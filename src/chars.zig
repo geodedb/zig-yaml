@@ -4,6 +4,8 @@
 //! Character classes of YAML 1.2.2, shared by the scanner and the compile-time
 //! parser.
 
+const std = @import("std");
+
 /// White space inside of a line (s-white).
 pub fn isBlank(c: u8) bool {
     return c == ' ' or c == '\t';
@@ -63,4 +65,49 @@ pub fn plainTextEnd(input: []const u8, start: usize, in_flow: bool) usize {
         end = pos + 1;
     }
     return end;
+}
+
+/// What the escape `\` + `c` of a double-quoted scalar means, if this does not
+/// depend on digits or lines after it.
+pub fn simpleEscape(c: u8) ?[]const u8 {
+    return switch (c) {
+        '0' => "\x00",
+        'a' => "\x07",
+        'b' => "\x08",
+        't', '\t' => "\t",
+        'n' => "\n",
+        'v' => "\x0B",
+        'f' => "\x0C",
+        'r' => "\r",
+        'e' => "\x1B",
+        ' ' => " ",
+        '"' => "\"",
+        '/' => "/",
+        '\\' => "\\",
+        'N' => "\u{85}",
+        '_' => "\u{A0}",
+        'L' => "\u{2028}",
+        'P' => "\u{2029}",
+        else => null,
+    };
+}
+
+/// The number of hexadecimal digits of the escape `\` + `c`.
+pub fn escapeDigits(c: u8) ?usize {
+    return switch (c) {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        else => null,
+    };
+}
+
+/// The value of exactly `digits` (at most 8) hexadecimal digits at `start`.
+pub fn hexDigits(input: []const u8, start: usize, digits: usize) ?u21 {
+    if (input.len - start < digits) return null;
+    var value: u32 = 0;
+    for (input[start..][0..digits]) |c| {
+        value = value << 4 | (std.fmt.charToDigit(c, 16) catch return null);
+    }
+    return std.math.cast(u21, value);
 }

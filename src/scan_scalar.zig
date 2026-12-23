@@ -86,7 +86,7 @@ fn skipToContinuation(s: *Scanner, in_flow: bool) usize {
         const spaces = s.skipSpaces();
         s.skipBlanks();
         if (s.atEnd() or chars.isBreak(s.input[s.pos])) continue;
-        if (spaces >= s.minIndent() and continuesPlain(s, in_flow)) return breaks;
+        if ((in_flow or spaces >= s.minIndent()) and continuesPlain(s, in_flow)) return breaks;
         break;
     }
     s.pos = pos;
@@ -167,10 +167,8 @@ fn skipQuotedBreaks(s: *Scanner, quote: u8, context: []const u8) ScanError!usize
         if (s.atEnd()) return breaks;
         const c = s.input[s.pos];
         if (chars.isBreak(c)) continue;
-        // The closing quote cannot be mistaken for block structure.
-        if (spaces < s.minIndent() and c != quote) {
-            return s.fail(if (s.pos > blanks_start) error.TabInIndentation else error.UnexpectedCharacter, context);
-        }
+        // Fewer spaces are accepted, see `Scanner.fetchToken`.
+        if (spaces < s.minIndent() and s.pos > blanks_start and c != quote) return s.fail(error.TabInIndentation, context);
         return breaks;
     }
 }
@@ -179,36 +177,16 @@ fn scanEscape(s: *Scanner, text: *Text, context: []const u8) ScanError!void {
     const start = s.pos;
     s.pos += 1;
     if (s.atEnd()) return error.UnterminatedString;
-    const plain: []const u8 = switch (s.input[s.pos]) {
-        '0' => "\x00",
-        'a' => "\x07",
-        'b' => "\x08",
-        't', '\t' => "\t",
-        'n' => "\n",
-        'v' => "\x0B",
-        'f' => "\x0C",
-        'r' => "\r",
-        'e' => "\x1B",
-        ' ' => " ",
-        '"' => "\"",
-        '/' => "/",
-        '\\' => "\\",
-        'N' => "\u{85}",
-        '_' => "\u{A0}",
-        'L' => "\u{2028}",
-        'P' => "\u{2029}",
-        'x' => return appendCodePoint(s, text, 2, start, context),
-        'u' => return appendCodePoint(s, text, 4, start, context),
-        'U' => return appendCodePoint(s, text, 8, start, context),
-        '\n', '\r' => {
-            // The break itself vanishes; the empty lines after it do not.
-            const breaks = try skipQuotedBreaks(s, '"', context);
-            return text.appendNTimes(s.allocator, '\n', breaks - 1);
-        },
-        else => {
-            s.pos = start;
-            return s.fail(error.InvalidEscapeSequence, context);
-        },
+    const c = s.input[s.pos];
+    if (chars.isBreak(c)) {
+        // The break itself vanishes; the empty lines after it do not.
+        const breaks = try skipQuotedBreaks(s, '"', context);
+        return text.appendNTimes(s.allocator, '\n', breaks - 1);
+    }
+    if (chars.escapeDigits(c)) |digits| return appendCodePoint(s, text, digits, start, context);
+    const plain = chars.simpleEscape(c) orelse {
+        s.pos = start;
+        return s.fail(error.InvalidEscapeSequence, context);
     };
     try text.appendSlice(s.allocator, plain);
     s.pos += 1;
@@ -217,7 +195,7 @@ fn scanEscape(s: *Scanner, text: *Text, context: []const u8) ScanError!void {
 /// Append the character of the escape at `start`, whose `digits` hexadecimal
 /// digits follow the current position.
 fn appendCodePoint(s: *Scanner, text: *Text, digits: usize, start: usize, context: []const u8) ScanError!void {
-    const code_point = hexDigits(s.input, s.pos + 1, digits) orelse {
+    const code_point = chars.hexDigits(s.input, s.pos + 1, digits) orelse {
         s.pos = start;
         return s.fail(error.InvalidEscapeSequence, context);
     };
@@ -228,15 +206,6 @@ fn appendCodePoint(s: *Scanner, text: *Text, digits: usize, start: usize, contex
     };
     try text.appendSlice(s.allocator, buf[0..len]);
     s.pos += 1 + digits;
-}
-
-fn hexDigits(input: []const u8, start: usize, digits: usize) ?u21 {
-    if (input.len - start < digits) return null;
-    var value: u32 = 0;
-    for (input[start..][0..digits]) |c| {
-        value = value << 4 | (std.fmt.charToDigit(c, 16) catch return null);
-    }
-    return std.math.cast(u21, value);
 }
 
 // ============================================================================

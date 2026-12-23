@@ -357,7 +357,8 @@ pub const Scanner = struct {
     }
 
     /// The fewest spaces before a line that continues a node, because the node
-    /// belongs to a block collection at `indent`.
+    /// belongs to a block collection at `indent`. Quoted scalars and flow
+    /// collections can have fewer, but no tab instead of them.
     pub fn minIndent(self: *const Self) usize {
         return @intCast(self.indent + 1);
     }
@@ -470,15 +471,10 @@ pub const Scanner = struct {
         self.document_open = true;
 
         const c = self.input[self.pos];
-        if (at_line_start) {
-            const col: i32 = @intCast(self.pos - self.line_start);
-            if (!self.inFlow()) {
-                try self.unwindIndent(col);
-            } else if (col <= self.indent and c != ']' and c != '}') {
-                // A closing bracket cannot be mistaken for block structure.
-                return self.fail(error.UnexpectedCharacter, "flow collection is not indented");
-            }
-        }
+        // The specification wants the lines of a flow collection to be indented
+        // further than the block collection around it. Like libyaml, accept
+        // them anywhere: files do so, and the brackets leave no doubt.
+        if (at_line_start and !self.inFlow()) try self.unwindIndent(@intCast(self.pos - self.line_start));
 
         switch (c) {
             '[' => return self.fetchFlowStart(.flow_seq_start, .sequence),

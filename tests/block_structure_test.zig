@@ -173,6 +173,17 @@ test "ENG-8175: line folding of quoted and plain scalars" {
     });
 }
 
+test "ENG-8175: quoted scalars and flow collections can continue in any column" {
+    try expectCases(&.{
+        .{ "a:\n  b: \"c\n  d\"\n  e: 1\n", "{\"@\":[[\"a\",{\"@\":[[\"b\",\"c d\"],[\"e\",1]]}]]}" },
+        .{ "a: \"b\nc\n\nd: e\"\nf: 'g\n'\n", "{\"@\":[[\"a\",\"b c\\nd: e\"],[\"f\",\"g \"]]}" },
+        .{ "- a: \"b \\\n{ c }\n}}\"\n  d: 1\n", "[{\"@\":[[\"a\",\"b { c } }}\"],[\"d\",1]]}]" },
+        .{ "a:\n  b: [c,\n  d,\ne f\n g]\nh: 1\n", "{\"@\":[[\"a\",{\"@\":[[\"b\",[\"c\",\"d\",\"e f g\"]]]}],[\"h\",1]]}" },
+    });
+    // Not where it would be a document marker, and not after a tab.
+    try expectRefused(&.{ "a: \"b\n---\nc\"\n", "a: [b,\n---\nc]\n", "a: [b\n...\n]\n", "a: \"b\n\tc\"\n", "a: [b,\n\tc]\n" });
+}
+
 test "ENG-8175: indicators inside of flow collections" {
     try expectCases(&.{
         .{ "[?a, -b, :c, a?b, d:e]\n", "[\"?a\",\"-b\",\":c\",\"a?b\",\"d:e\"]" },
@@ -182,4 +193,19 @@ test "ENG-8175: indicators inside of flow collections" {
         .{ "a: {\n  b: c\n}\nd: [\n  e,\n]\n", "{\"@\":[[\"a\",{\"@\":[[\"b\",\"c\"]]}],[\"d\",[\"e\"]]]}" },
         .{ "{\n\t\"a\": [\n\t\t1\n\t]\n}\n", "{\"@\":[[\"a\",[1]]]}" },
     });
+}
+
+test "ENG-8177: empty lines before the text of a block scalar are kept" {
+    try expectCases(&.{
+        .{ "|\n\n  a\n", "\"\\na\\n\"" },
+        .{ "|\n\n\n  a\n", "\"\\n\\na\\n\"" },
+        .{ ">\n\n  a\n  b\n", "\"\\na b\\n\"" },
+        .{ ">\n\n\n  a\n", "\"\\n\\na\\n\"" },
+        .{ "a: |-\n\n  b\nc: 1\n", "{\"@\":[[\"a\",\"\\nb\"],[\"c\",1]]}" },
+        .{ "|2\n\n  a\n", "\"\\na\\n\"" },
+        .{ "|\n  \n  a\n", "\"\\na\\n\"" },
+        .{ "|\r\n\r\n  a\r\n", "\"\\na\\n\"" },
+    });
+    // More spaces than the text would make the indentation unclear.
+    try expectRefused(&.{"|\n    \n  a\n"});
 }
