@@ -8,9 +8,12 @@ This document describes the architecture of the yaml library.
 src/
 ├── yaml.zig        # Main entry point and unified public API
 ├── scanner.zig     # Lexical tokenization (O(n) streaming)
+├── scan_scalar.zig # Plain, quoted and block scalars of the scanner
+├── chars.zig       # Character classes and escapes
 ├── parser.zig      # Event-based parser (push-down automaton)
 ├── composer.zig    # Document graph construction
 ├── resolver.zig    # Schema-based value resolution
+├── integer.zig     # Integer notations and their decimal text
 ├── emitter.zig     # Canonical YAML output
 ├── validate.zig    # Schema validation
 ├── json.zig        # JSON conversion
@@ -94,6 +97,12 @@ Key features:
 
 - **Single-pass processing**: O(n) complexity with no backtracking
 - **Indent tracking**: Maintains a stack for block structure indentation
+- **Simple keys**: The token of a node that may be a mapping key is held back
+  until the node ends. A `:` after it, on the same line and within 1024
+  characters, makes the node a key, and a `KEY` token (and `BLOCK-MAP-START` for
+  the first key of a mapping) goes out in front of it. There is no search
+  for a colon and a space, so text in quotes, comments and nested collections cannot be mistaken
+  for a key
 - **Scalar handling**: Processes all five scalar styles:
   - Plain (unquoted)
   - Single-quoted (`'...'`)
@@ -106,7 +115,7 @@ Token types:
 
 ```text
 STREAM-START/END, DOC-START/END (---/...)
-KEY (?), VALUE (:), BLOCK-ENTRY (-)
+KEY (? or found by VALUE), VALUE (:), BLOCK-ENTRY (-)
 FLOW-SEQ-START/END ([]), FLOW-MAP-START/END ({})
 ANCHOR (&), ALIAS (*), TAG (!), DIRECTIVE (%)
 SCALAR (with style indicator)
@@ -161,7 +170,9 @@ pub const Document = struct {
     arena: ArenaAllocator,
     root: NodeId,
     nodes: ArrayList(Node),
-    anchors: StringHashMap(NodeId),
+    anchors: StringHashMap(NodeId),       // last node of each name
+    aliases: AutoHashMap(NodeId, ?NodeId), // what each alias node means
+    schema: Schema,
 };
 ```
 

@@ -7,36 +7,109 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+### Breaking changes
 
-- **Behavior change:** quoted (`'...'`, `"..."`), literal (`|`) and folded (`>`)
-  scalars and scalars tagged `!` now always resolve to strings, for keys and
-  values, in every schema (ENG-8166). Before, `"8080"`, `"true"`, `"null"`,
-  `"1.10"` and `""` became an integer, a boolean, null, a float and null.
-  Callers that read a quoted number or boolean as `.int`, `.float` or `.bool`,
-  or validate it with `yaml.schema.int`, must remove the quotes in the document,
-  tag the value (`!!int "8080"`), or convert the string themselves.
-- `unique_keys` no longer reports `1` and `"1"` in one mapping as duplicates:
-  the first is an integer, the second a string (ENG-8166).
-- **Behavior change:** `toJson` and `toJsonArray` return `error.DuplicateKey`
-  when two keys of a mapping have the same text in JSON, such as `1` and `"1"`,
-  or `0x1` and `1`. Before, they wrote the key twice (ENG-8166).
-- **Behavior change:** content that no node consumes after a document, such as a
-  stray `]`, `}` or `,`, is an `unexpected_token` error (ENG-8167). This includes
-  a flow collection as an implicit key of a block mapping (`[a]: b`), which is
-  valid YAML but not supported: it was read as several wrong documents.
-- **Behavior change:** aliases and `%TAG` prefixes may add at most
-  `max(max_bytes, max_scalar_bytes)` bytes. `resolveToValue` can return the new
-  `error.MaxExpansionExceeded` (ENG-8167).
-- **Behavior change:** a literal (`|`) or folded (`>`) block scalar keeps its
-  last line break, as YAML 1.2.2 section 8.1.1.2 requires (ENG-8168). Before,
-  it was always removed. Use `|-` or `>-` to remove it.
-- **Behavior change:** `!!float 3` is the float 3, and `!!float x` returns the new
-  `error.InvalidTaggedScalar` from `resolveToValue` (ENG-8168). Before, both gave
-  an empty string.
+These change values or errors for existing documents and callers.
+
+Types of scalars:
+
+- Quoted (`'...'`, `"..."`), literal (`|`) and folded (`>`) scalars and scalars
+  tagged `!` now always resolve to strings, for keys and values, in every schema
+  (ENG-8166). Before, `"8080"`, `"true"`, `"null"`, `"1.10"` and `""` became an
+  integer, a boolean, null, a float and null. Callers that read a quoted number
+  or boolean as `.int`, `.float` or `.bool`, or validate it with
+  `yaml.schema.int`, must remove the quotes in the document, tag the value
+  (`!!int "8080"`), or convert the string themselves.
+- `resolveToValue` returns the new `error.InvalidTaggedScalar` for a scalar
+  tagged `!!null`, `!!bool`, `!!int` or `!!float` whose text is no value of that
+  type (ENG-8168, ENG-8176). Before, `!!null x` was null, `!!bool x` false, and
+  `!!int x` a `big_int` with the text `x`.
+- `!!bool`, `!!int`, `!!float` and `!!null` read the notations of the selected
+  schema: `!!bool yes` is true and `!!int 010` is 8 in YAML 1.1, and
+  `!!bool True` is an error in the JSON schema (ENG-8176). `!!float 3` is the
+  float 3 (ENG-8168); before, it was an empty string.
+- `big_int` holds canonical decimal text (`-?[1-9][0-9]*`): `+` and leading zeros
+  are removed, and `0x`, `0o` and `0b` numbers are converted (ENG-8176). With
+  more than 1024 digits, these return the new `error.IntegerTooLong`.
+- Integers that do not fit an `i64` are `big_int` in YAML 1.1 as well. Before,
+  they were strings (ENG-8176).
+- Numbers with a fraction or exponent and `_`, such as `1_0.5`, are strings in
+  the core schema. Only YAML 1.1 has them (ENG-8176).
+
+Text of scalars:
+
+- A literal or folded block scalar keeps its last line break, as YAML 1.2.2
+  section 8.1.1.2 requires (ENG-8168), and the empty lines before its text
+  (ENG-8177). Before, they were removed. Use `|-` or `>-` to remove the last line
+  break.
+- Lines of quoted scalars are folded as the specification says: white space
+  around a line break is removed, a line break directly after the opening quote
+  becomes a space, and empty lines are kept (ENG-8175).
+- `%xx` escapes in tags are decoded (ENG-8175).
+
+Structure and errors:
+
+- Every token that cannot stand where it is read is an error, such as `a: b: c`,
+  `a: - b`, or a line that is indented differently than the nodes around it.
+  Before, many of them were ignored or gave other documents (ENG-8167,
+  ENG-8175).
+- A key without `?` is on one line and has at most 1024 characters (ENG-8175).
+- A plain scalar cannot start with `@`, `` ` ``, `%`, `,` or `]` (ENG-8175). Put it
+  in quotes.
+- A comment needs white space before its `#`, also after `]`, `}` or a quote
+  (ENG-8175).
+- An alias means the last node before it with that anchor. Before, it was the
+  last one in the document, also when it came after the alias. An alias before
+  its anchor now is `error.UndefinedAnchor` (ENG-8175).
+- `unique_keys` compares the values of scalar keys: `0x1` and `1`, or `~` and
+  `null`, are the same key, and an alias counts as the scalar it means
+  (ENG-8176). `1` and `"1"` are different keys: the first is an integer, the
+  second a string (ENG-8166).
+- Aliases and `%TAG` prefixes may add at most `max(max_bytes, max_scalar_bytes)`
+  bytes. `resolveToValue` can return the new `error.MaxExpansionExceeded`
+  (ENG-8167).
+
+Output and API:
+
+- `toJson` and `toJsonArray` return `error.DuplicateKey` when two keys of a
+  mapping have the same text in JSON, such as `1` and `"1"`. Before, they wrote
+  the key twice (ENG-8166).
+- `toJson`, `toJsonArray`, `dumpAll` and `debugJsonValue` return the new
+  `error.InvalidInteger` for a `big_int` whose text is not a decimal number
+  (ENG-8176).
+- The scanner (`yaml.scanner`) gives a `key` token before every key, also without
+  `?`, and the resolved tag as the value of a `tag` token. `ValueIndicatorResult`
+  is removed (ENG-8175).
+- `comptimeParse` refuses what it cannot read with a compile error, such as
+  anchors, tags, block scalars, scalars over several lines and duplicate keys
+  (ENG-8177). It types plain scalars like the core schema: `0x1F` is 31 and
+  `0755` a string.
+
+### Added
+
+- Flow collections, and scalars with an anchor, a tag or an alias, can be keys of
+  block mappings: `[a]: b`, `&x a: b`, `*x : b` (ENG-8175).
+- `Document.aliasTarget` gives the node that an alias means, and
+  `Document.schema` the schema with which a document was read (`yaml.composer`)
+  (ENG-8175, ENG-8176).
 
 ### Fixed
 
+- An empty value swallowed the next key (`a:\nb:` gave `{a: "b", null: null}`),
+  and an empty block scalar the next line. Quotes, comments, anchors and tags
+  before or around a `: ` misled the parser. Mapping keys are now found as the
+  simple keys of the specification (ENG-8175).
+- Text could add members or nodes of its own to the output of `toJson` and
+  `dumpAll`: `!!int '1,"admin":true'` gave `{"id":1,"admin":true}`. Hexadecimal
+  and octal numbers over 64 bits, and those with `+`, gave invalid JSON
+  (ENG-8176).
+- `dumpAll` wrote collections as keys, keys over 1024 characters, empty
+  collections and strings that start with a byte order mark so that they could
+  not be read again (ENG-8175).
+- `debugJsonGraph` infers types with the schema of the document instead of the
+  core schema, and escapes tags and anchors (ENG-8176).
+- `comptimeParse` lost the keys after the first one of a mapping in a sequence,
+  took `- http://h/p` for a mapping and cut `'it''s'` (ENG-8177).
 - A number with two signs, such as `--1`, `0x-1` or `1:30.-5`, is a string. Some
   of them were read as numbers in YAML 1.1 and for `!!int`, and texts such as
   `--9223372036854775808` crashed `loadAll`, `resolveToValue` and `dumpAll` with

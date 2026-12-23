@@ -14,9 +14,10 @@ A complete YAML 1.2.2 parser and emitter library for Zig.
 
 - Broad YAML 1.2.2 support: block/flow collections, anchors & aliases (with
   cycle detection), tags, multi-document streams, block scalars, and the
-  failsafe/json/core/yaml11 schemas. Conformance against the official
-  yaml-test-suite is wired into CI (`zig build test-suite`) and is being driven
-  toward full coverage; see `docs/GAP_ANALYSIS.md` for the tracked exceptions.
+  failsafe/json/core/yaml11 schemas. The official yaml-test-suite is wired into
+  CI (`zig build test-suite`): 403 of its 406 cases pass. The other three are
+  invalid documents that are read on purpose, as libyaml does: lines of flow
+  collections and quoted scalars that are not indented.
 - Streaming event-based parser (O(n) complexity)
 - Document graph representation with anchor/alias preservation at the graph
   layer (note: `resolveToValue` → `dumpAll` expands/inlines aliases)

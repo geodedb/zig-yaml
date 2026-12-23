@@ -133,7 +133,7 @@ pub const Value = union(enum) {
     null,
     bool: bool,
     int: i64,
-    big_int: []const u8,  // For integers exceeding i64
+    big_int: []const u8,  // Integer exceeding i64, as `-?[1-9][0-9]*`
     float: f64,
     inf_pos,              // Positive infinity
     inf_neg,              // Negative infinity
@@ -143,6 +143,32 @@ pub const Value = union(enum) {
     map: []struct { k: Value, v: Value },
 };
 ```
+
+### Errors
+
+`resolveToValue` returns:
+
+| Error | Cause |
+|-------|-------|
+| `error.UndefinedAnchor` | An alias without an anchor of that name before it |
+| `error.AliasCycle` | An alias inside of the node that it means |
+| `error.InvalidTaggedScalar` | A scalar tagged `!!null`, `!!bool`, `!!int` or `!!float` whose text is no value of that type in the selected schema, such as `!!int x` |
+| `error.IntegerTooLong` | A hexadecimal, octal or binary integer that does not fit an `i64` and has more than 1024 digits |
+| `error.MaxNodesExceeded`, `error.MaxDepthExceeded`, `error.MaxExpansionExceeded` | A limit of the [parse options](#parse-options) |
+
+`!!int` also accepts leading zeros and `_` between digits. In the failsafe
+schema, the typed tags read the notations of the core schema.
+
+### Block scalars
+
+A literal (`|`) or folded (`>`) block scalar keeps its last line break and the
+empty lines before its text:
+
+| Document | Value |
+|----------|-------|
+| `"\|\n\n  text\n\n"` | `"\ntext\n"` |
+| `"\|-\n\n  text\n\n"` | `"\ntext"` |
+| `"\|+\n\n  text\n\n"` | `"\ntext\n\n"` |
 
 ## Emitter
 
@@ -172,6 +198,9 @@ defer allocator.free(output);
 | `quote_style` | QuoteStyle | .minimal | minimal, single, double |
 | `blank_lines_between_keys` | bool | false | Add blank lines |
 
+`dumpAll` returns `error.InvalidInteger` for a `big_int` whose text is not
+`-?(0|[1-9][0-9]*)`. Values from `resolveToValue` always are.
+
 ## Schema Selection
 
 ### Available Schemas
@@ -194,7 +223,7 @@ specific tag still applies: `!!int "8080"` is an integer.
 |-------|------|----------|
 | yes/no | string | bool |
 | on/off | string | bool |
-| 0755 | int(755) | int(493) octal |
+| 0755 | string | int(493) octal |
 | 1:30:00 | string | int(5400) |
 
 ## Validation
@@ -259,12 +288,13 @@ defer allocator.free(json);
 | Error | Cause |
 |-------|-------|
 | `error.InvalidFloat` | NaN or infinity as a value |
+| `error.InvalidInteger` | A `big_int` whose text is not `-?(0\|[1-9][0-9]*)` |
 | `error.UnsupportedKey` | A sequence, mapping, NaN or infinity as a key |
 | `error.DuplicateKey` | Two keys of a mapping with the same text in JSON |
 
 Every key is a string in JSON. Keys that `unique_keys` accepts as different can
-therefore have the same text: `1` and `"1"`, `null` and `"null"`, `true` and
-`'true'`, or `0x1` and `1`.
+therefore have the same text: `1` and `"1"`, `null` and `"null"`, or `true` and
+`'true'`.
 
 ## Comptime Parsing
 
@@ -274,6 +304,12 @@ Parse YAML at compile time for embedded configuration.
 const config = comptime yaml.comptimeParse(@embedFile("config.yaml"));
 const name = config.get("name").?.asString().?;
 ```
+
+It reads block and flow collections, and plain and quoted scalars on one line,
+with the types of the core schema. Floats, and integers that do not fit an `i64`,
+are strings with their text. Everything else is a compile error: anchors,
+aliases, tags, directives, block scalars, scalars over several lines, keys with
+`?` or that are collections, `[a: b]`, duplicate keys and more than one document.
 
 ## Error Handling
 
@@ -324,7 +360,7 @@ try yaml.writeError(stderr, err);
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `schema` | Schema | .core | Schema for type resolution |
-| `unique_keys` | bool | true | Reject duplicate keys; `1` and `"1"` are different keys here, but not in `toJson` |
+| `unique_keys` | bool | true | Reject scalar keys with the same value, such as `1` and `0x1`; `1` and `"1"` are different keys here, but not in `toJson` |
 | `max_bytes` | usize | 8 MB | Maximum input size |
 | `max_depth` | u16 | 200 | Maximum nesting depth |
 | `max_nodes` | u32 | 1,000,000 | Maximum node count |
@@ -339,6 +375,13 @@ Two limits follow from these options:
   to the scalar text that `resolveToValue` copies for the aliases of a document
   (`error.MaxExpansionExceeded`), and to the `%TAG` prefixes longer than 18 bytes
   added to the tags of a stream (`input_too_large`).
+
+Memory is a multiple of the input. Plan for 200 times the size of an untrusted
+input: `loadAll` needs about 150 times for a stream of empty documents (`---`
+lines), and `loadAll` with `resolveToValue` about 130 times for a flow sequence
+of empty pairs (`[? ,? ,...]`). `max_nodes` bounds this as well, because these
+inputs have a node for every 2 to 4 bytes. Lower `max_bytes` and `max_nodes` where
+memory is scarce.
 
 ## Generating Full Documentation
 
