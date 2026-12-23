@@ -313,6 +313,7 @@ pub const Composer = struct {
     fn keySetForDepth(self: *Self, depth: u16) ComposerError!*SeenKeys {
         while (self.key_set_pool.items.len <= depth) {
             const set = try self.allocator.create(SeenKeys);
+            errdefer self.allocator.destroy(set);
             set.* = SeenKeys.init(self.allocator);
             try self.key_set_pool.append(self.allocator, set);
         }

@@ -118,6 +118,7 @@ pub const Scanner = struct {
         try limits.validateUtf8(input);
 
         var tag_dirs = std.StringHashMap([]const u8).init(allocator);
+        errdefer tag_dirs.deinit();
         try tag_dirs.put("!", "!");
         try tag_dirs.put("!!", core_tag_prefix);
 
@@ -167,6 +168,13 @@ pub const Scanner = struct {
         self.flow_context_stack.deinit(self.allocator);
         self.flow_start_col_stack.deinit(self.allocator);
         self.flow_start_line_stack.deinit(self.allocator);
+    }
+
+    /// Hand `string` over to the scanner, which frees it in `deinit`.
+    fn own(self: *Self, string: []const u8) error{OutOfMemory}![]const u8 {
+        errdefer self.allocator.free(string);
+        try self.allocated_strings.append(self.allocator, string);
+        return string;
     }
 
     /// Record the current position as the error location with optional context
@@ -730,8 +738,7 @@ pub const Scanner = struct {
             self.advance();
         }
         const value = std.mem.trim(u8, value_buf.items, " \t");
-        const alloc_value = try self.allocator.dupe(u8, value);
-        try self.allocated_strings.append(self.allocator, alloc_value);
+        const alloc_value = try self.own(try self.allocator.dupe(u8, value));
         if (std.mem.eql(u8, name, "YAML")) {
             // Check for duplicate YAML directive
             if (self.seen_yaml_directive) {
@@ -784,15 +791,12 @@ pub const Scanner = struct {
             const handle = parts.next() orelse "";
             const prefix = parts.next() orelse "";
             if (handle.len > 0 and prefix.len > 0) {
-                const h = try self.allocator.dupe(u8, handle);
-                const p = try self.allocator.dupe(u8, prefix);
-                try self.allocated_strings.append(self.allocator, h);
-                try self.allocated_strings.append(self.allocator, p);
+                const h = try self.own(try self.allocator.dupe(u8, handle));
+                const p = try self.own(try self.allocator.dupe(u8, prefix));
                 try self.tag_directives.put(h, p);
             }
         }
-        const alloc_name = try self.allocator.dupe(u8, name);
-        try self.allocated_strings.append(self.allocator, alloc_name);
+        const alloc_name = try self.own(try self.allocator.dupe(u8, name));
         self.pending_directive = true;
         return Token{ .type = .directive, .start_line = start_line, .start_col = start_col, .start_offset = @intCast(start_pos), .end_offset = @intCast(self.pos), .value = alloc_name, .tag_suffix = alloc_value };
     }
@@ -806,8 +810,7 @@ pub const Scanner = struct {
         while (self.pos < self.input.len and isAnchorChar(self.input[self.pos])) self.advance();
         if (self.pos == name_start) return error.InvalidAnchorName;
         const name = self.input[name_start..self.pos];
-        const alloc_name = try self.allocator.dupe(u8, name);
-        try self.allocated_strings.append(self.allocator, alloc_name);
+        const alloc_name = try self.own(try self.allocator.dupe(u8, name));
 
         const anchor_token = Token{ .type = .anchor, .start_line = start_line, .start_col = start_col, .start_offset = @intCast(start_pos), .end_offset = @intCast(self.pos), .value = alloc_name };
 
@@ -890,8 +893,7 @@ pub const Scanner = struct {
         while (self.pos < self.input.len and isAnchorChar(self.input[self.pos])) self.advance();
         if (self.pos == name_start) return error.InvalidAnchorName;
         const name = self.input[name_start..self.pos];
-        const alloc_name = try self.allocator.dupe(u8, name);
-        try self.allocated_strings.append(self.allocator, alloc_name);
+        const alloc_name = try self.own(try self.allocator.dupe(u8, name));
 
         const alias_token = Token{ .type = .alias, .start_line = start_line, .start_col = start_col, .start_offset = @intCast(start_pos), .end_offset = @intCast(self.pos), .value = alloc_name };
 
@@ -957,10 +959,8 @@ pub const Scanner = struct {
                 }
             }
         }
-        const alloc_handle = try self.allocator.dupe(u8, handle);
-        const alloc_suffix = try self.allocator.dupe(u8, suffix);
-        try self.allocated_strings.append(self.allocator, alloc_handle);
-        try self.allocated_strings.append(self.allocator, alloc_suffix);
+        const alloc_handle = try self.own(try self.allocator.dupe(u8, handle));
+        const alloc_suffix = try self.own(try self.allocator.dupe(u8, suffix));
         const tag_token = Token{ .type = .tag, .start_line = start_line, .start_col = start_col, .start_offset = @intCast(start_pos), .end_offset = @intCast(self.pos), .tag_handle = alloc_handle, .tag_suffix = alloc_suffix };
 
         // Check if this tag starts a map key (tag [content] :)
@@ -1034,8 +1034,7 @@ pub const Scanner = struct {
             }
             if (ch == '"') {
                 self.advance();
-                const val = try result.toOwnedSlice(self.allocator);
-                try self.allocated_strings.append(self.allocator, val);
+                const val = try self.own(try result.toOwnedSlice(self.allocator));
                 try self.limit_checker.checkScalarSize(val.len);
                 const scalar_token = Token{ .type = .scalar, .style = .double_quoted, .start_line = start_line, .start_col = start_col, .start_offset = @intCast(start_pos), .end_offset = @intCast(self.pos), .value = val };
 
@@ -1330,8 +1329,7 @@ pub const Scanner = struct {
                     self.advance();
                 } else {
                     self.advance();
-                    const val = try result.toOwnedSlice(self.allocator);
-                    try self.allocated_strings.append(self.allocator, val);
+                    const val = try self.own(try result.toOwnedSlice(self.allocator));
                     try self.limit_checker.checkScalarSize(val.len);
                     const scalar_token = Token{ .type = .scalar, .style = .single_quoted, .start_line = start_line, .start_col = start_col, .start_offset = @intCast(start_pos), .end_offset = @intCast(self.pos), .value = val };
 
@@ -1608,8 +1606,7 @@ pub const Scanner = struct {
             .clip => {},
             .keep => for (0..trailing_newlines) |_| try result.append(self.allocator, '\n'),
         }
-        const val = try result.toOwnedSlice(self.allocator);
-        try self.allocated_strings.append(self.allocator, val);
+        const val = try self.own(try result.toOwnedSlice(self.allocator));
         try self.limit_checker.checkScalarSize(val.len);
         // Mark that we've seen content (for directive validation)
         self.seen_content = true;
@@ -1769,8 +1766,7 @@ pub const Scanner = struct {
             self.advance();
         }
         while (result.items.len > 0 and (result.items[result.items.len - 1] == ' ' or result.items[result.items.len - 1] == '\t')) _ = result.pop();
-        const val = try result.toOwnedSlice(self.allocator);
-        try self.allocated_strings.append(self.allocator, val);
+        const val = try self.own(try result.toOwnedSlice(self.allocator));
         try self.limit_checker.checkScalarSize(val.len);
 
         // If scalar ended with a comment (inline or on a continuation-like line), check for invalid continuation
@@ -2008,8 +2004,7 @@ pub const Scanner = struct {
                     return err;
                 };
             }
-            const full = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, suffix });
-            try self.allocated_strings.append(self.allocator, full);
+            const full = try self.own(try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, suffix }));
             return full;
         }
         // Undefined tag handle is an error (only predefined handles ! and !! are valid without directives)

@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dumpAll` quotes strings that start with `...`, and uses double quotes for
   strings with control characters under `quote_style = .single`, where line
   breaks were lost (ENG-8168).
+- `loadAll` and the streaming parser no longer leak memory when an allocation
+  fails (ENG-8168).
 - The parser gave empty documents without end for inputs such as `]`
   (ENG-8167).
 - Many `...` lines overflowed the native stack and crashed (ENG-8167).

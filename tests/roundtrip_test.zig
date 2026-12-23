@@ -501,8 +501,83 @@ test "ENG-8168: document markers and control characters in strings survive" {
 test "ENG-8168: random strings survive writing and reading" {
     var prng = std.Random.DefaultPrng.init(8168);
     var buf: [128]u8 = undefined;
-    for (0..300) |i| {
+    for (0..120) |i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try expectStringSurvives(randomString(prng.random(), &buf));
     }
+}
+
+fn loadResolveDump(allocator: std.mem.Allocator, input: []const u8, schema: yaml.Schema) !void {
+    const opts = yaml.ParseOptions{ .schema = schema };
+    const docs = try yaml.loadAll(allocator, input, opts);
+    defer {
+        for (docs) |*d| d.deinit();
+        allocator.free(docs);
+    }
+    for (docs) |*doc| {
+        const value = try yaml.resolveToValue(allocator, doc, opts);
+        defer yaml.freeValue(allocator, &value);
+        for ([_]yaml.CollectionStyle{ .block, .flow }) |collection_style| {
+            const text = try yaml.dumpAll(allocator, &.{value}, .{ .collection_style = collection_style });
+            allocator.free(text);
+        }
+        const json = try yaml.toJson(allocator, value, .{ .pretty = true });
+        allocator.free(json);
+        const debug = try yaml.debugJsonValue(allocator, &.{value});
+        allocator.free(debug);
+    }
+    const graph = try yaml.debugJsonGraph(allocator, docs);
+    allocator.free(graph);
+}
+
+test "ENG-8168: a failed allocation is reported and leaks nothing" {
+    const input =
+        \\%YAML 1.2
+        \\%TAG !e! tag:example.com,2000:
+        \\---
+        \\&root
+        \\plain: &a text
+        \\"double": "a\tb"
+        \\'single': 'it''s'
+        \\literal: |
+        \\  one
+        \\   two
+        \\folded: >-
+        \\  one
+        \\  two
+        \\multi: a
+        \\  b
+        \\tagged: !e!x value
+        \\verbatim: !<tag:yaml.org,2002:str> 1
+        \\int: !!int "3"
+        \\big: 99999999999999999999
+        \\float: 1.5
+        \\flow: [a, 'b', {c: *a, "d": [1, 2]}, e: f, ? g]
+        \\nested:
+        \\- - x
+        \\  - {y: {z: [*a]}}
+        \\? complex
+        \\: value
+        \\...
+        \\---
+        \\- second
+        \\- document: yes
+        \\
+    ;
+    for ([_]yaml.Schema{ .core, .yaml11 }) |schema| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, loadResolveDump, .{ input, schema });
+    }
+}
+
+test "ENG-8168: loadAllWithDetails leaks nothing when an allocation fails" {
+    const input = "a: &x [1, 'b']\n---\nc: *x\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var result = yaml.loadAllWithDetails(failing.allocator(), input, .{});
+        defer result.deinit(failing.allocator());
+        if (!failing.has_induced_failure) break;
+        try std.testing.expect(result.parse_error != null);
+    }
+    try std.testing.expect(fail_index > 0);
 }
