@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `comptimeParse` reads quoted scalars in flow collections without the quotes and
   also with `,`, `]` or `}` in them, and no longer takes a quoted scalar with a
   colon, such as `"a: 1"`, for a mapping (ENG-8168).
+- `debugJsonGraph` and `debug_json.getResolvedTag` give the type that the
+  resolver gives. They differed for texts such as `Null` and `0x1F` in the JSON
+  schema and `0755` in the core schema (ENG-8168).
 - The parser gave empty documents without end for inputs such as `]`
   (ENG-8167).
 - Many `...` lines overflowed the native stack and crashed (ENG-8167).

@@ -413,3 +413,39 @@ test "ENG-8168: a scalar tagged !!float is a float or an error" {
         }
     }
 }
+
+test "ENG-8168: getResolvedTag agrees with the resolver" {
+    const allocator = testing.allocator;
+    const more_texts = [_][]const u8{
+        "0o",  "0O17", "0X1f", "0755",  "08", "007", "-0",  "+1.5", "1.",    "+.5",  "1e",                   "Null", "True",
+        "yEs", "1__0", "_1",   "1:60",  "1:", ":1",  "1_0", "0x_1", "0x1p3", "nan",  "1.5e+3",               "~~",   "--1",
+        "1-1", "0b2",  "0b",   "1:30.", "a",  "-",   ".",   "e",    "1e5e5", "-.5e", "99999999999999999999",
+    };
+    for (all_schemas) |schema| {
+        const inner_schema = std.meta.stringToEnum(yaml.resolver_mod.Schema, @tagName(schema)).?;
+        for (typed_texts ++ more_texts) |text| {
+            const input = try std.fmt.allocPrint(allocator, "? {s}\n", .{text});
+            defer allocator.free(input);
+            const opts = yaml.ParseOptions{ .schema = schema };
+            const docs = yaml.loadAll(allocator, input, opts) catch continue; // such as "- "
+            defer {
+                for (docs) |*d| d.deinit();
+                allocator.free(docs);
+            }
+            const inner = &docs[0].inner;
+            const key_id = inner.node(inner.root).m.items[0].k;
+            const value = try yaml.resolveToValue(allocator, &docs[0], opts);
+            defer yaml.freeValue(allocator, &value);
+            const expected = switch (value.map[0].k) {
+                .null => "!!null",
+                .bool => "!!bool",
+                .int, .big_int => "!!int",
+                .float, .inf_pos, .inf_neg, .nan => "!!float",
+                .str => "!!str",
+                .seq, .map => continue,
+            };
+            errdefer std.debug.print("schema {s}, text: {s}\n", .{ @tagName(schema), text });
+            try testing.expectEqualStrings(expected, yaml.debug_json.getResolvedTag(inner, key_id, inner_schema));
+        }
+    }
+}
