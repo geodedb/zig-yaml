@@ -236,3 +236,46 @@ test "ENG-8167: aliases expand to a bounded number of bytes and nodes" {
         try testing.expect(counter.allocated_bytes <= 2 * 1024 * 1024);
     }
 }
+
+test "ENG-8167: expansion stops exactly behind its limit" {
+    const allocator = testing.allocator;
+    // Three aliases to 10 bytes add 30 bytes.
+    const input = "[&a 0123456789, *a, *a, *a]";
+    for ([_]struct { usize, bool }{ .{ 29, false }, .{ 30, true }, .{ 31, true } }) |case| {
+        const docs = try yaml.loadAll(allocator, input, .{});
+        defer {
+            for (docs) |*d| d.deinit();
+            allocator.free(docs);
+        }
+        const opts = yaml.ParseOptions{ .max_bytes = 1, .max_scalar_bytes = case[0] };
+        const result = yaml.resolveToValue(allocator, &docs[0], opts);
+        if (case[1]) {
+            const value = try result;
+            yaml.freeValue(allocator, &value);
+        } else {
+            try testing.expectError(error.MaxExpansionExceeded, result);
+        }
+    }
+
+    // Two tags with a prefix of 20 bytes add 40 bytes.
+    const tags = "%TAG ! 01234567890123456789\n--- [!a b, !a c]\n";
+    try testing.expect((try drain(tags, .{ .max_bytes = tags.len, .max_scalar_bytes = 1 })).failed == false);
+    const long = "%TAG ! 01234567890123456789\n--- [!a b, !a b, !a b, !a b]\n";
+    try testing.expect(4 * 20 > long.len);
+    try testing.expect((try drain(long, .{ .max_bytes = long.len, .max_scalar_bytes = 79 })).failed);
+    try testing.expect(!(try drain(long, .{ .max_bytes = long.len, .max_scalar_bytes = 80 })).failed);
+}
+
+test "ENG-8167: Scanner.init leaks nothing when an allocation fails" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var scanner = yaml.scanner.Scanner.init(failing.allocator(), "a", .{}) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        scanner.deinit();
+        break;
+    }
+    try testing.expect(fail_index > 0);
+}

@@ -530,6 +530,9 @@ pub const Value = union(enum) {
     null,
     bool: bool,
     int: i64,
+    /// An integer that does not fit an i64, as canonical decimal text
+    /// (`-?[1-9][0-9]*`). `dumpAll` and `toJson` refuse any other text with
+    /// error.InvalidInteger.
     big_int: []const u8,
     float: f64,
     inf_pos,
@@ -565,8 +568,10 @@ pub const Value = union(enum) {
 /// error.MaxExpansionExceeded), which together defeat alias-amplification
 /// (billion-laughs) attacks.
 ///
-/// A scalar tagged `!!float` whose text is not a number returns
-/// error.InvalidTaggedScalar.
+/// A scalar tagged `!!null`, `!!bool`, `!!int` or `!!float` whose text is no
+/// value of that type returns error.InvalidTaggedScalar. An integer in another
+/// base than 10 that does not fit an i64 returns error.IntegerTooLong when it
+/// has more than 1024 digits.
 pub fn resolveToValue(a: std.mem.Allocator, doc: *const Document, o: ParseOptions) !Value {
     const inner_opts = parser_mod.ParseOptions{
         .schema = convertSchema(o.schema),
@@ -775,16 +780,13 @@ pub const ComptimeValue = comptime_mod.Value;
 /// This enables embedding YAML configuration directly in the binary.
 ///
 /// ## Supported subset
-/// The comptime parser is intentionally a **subset** of the runtime parser,
-/// sized for embedding small, trusted configuration (`@embedFile`/literals),
-/// not arbitrary untrusted input. It supports block and flow mappings and
-/// sequences, plain and quoted scalars, and nested structures. It does NOT
-/// implement anchors/aliases, tags, multi-document streams, directives, block
-/// scalars (`|`/`>`), or schema-based typing, and it has fixed comptime
-/// capacity limits (block sequence ≤ 256 items, block mapping ≤ 128 keys, flow
-/// collections ≤ 64 entries, nesting ≤ 64) that fail the build with a clear
-/// `@compileError` when exceeded. For anything beyond small embedded config,
-/// use the runtime `loadAll` / `resolveToValue` API.
+/// Block and flow mappings and sequences, and plain and quoted scalars on one
+/// line, with the types of the core schema. Floats, and integers that do not
+/// fit an i64, are strings with their text. Everything else is a compile error:
+/// anchors, aliases, tags, directives, block scalars, scalars over several
+/// lines, keys with `?` or that are collections, `[a: b]`, more than one
+/// document, and more than 64 levels of nesting. For these, use the runtime
+/// `loadAll` / `resolveToValue` API.
 ///
 /// Example:
 /// ```zig

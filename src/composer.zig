@@ -45,7 +45,13 @@ pub const Document = struct {
     arena: std.heap.ArenaAllocator,
     root: NodeId,
     nodes: std.ArrayList(Node),
+    /// The last node with each anchor name
     anchors: std.StringHashMap(NodeId),
+    /// The node that each alias node means: names can be used again. Null when
+    /// no node before the alias had the name.
+    aliases: std.AutoHashMapUnmanaged(NodeId, ?NodeId),
+    /// The schema of the options with which the document was read
+    schema: resolver.Schema,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) Document {
@@ -54,6 +60,8 @@ pub const Document = struct {
             .root = 0,
             .nodes = .empty,
             .anchors = std.StringHashMap(NodeId).init(allocator),
+            .aliases = .empty,
+            .schema = .core,
             .allocator = allocator,
         };
     }
@@ -61,6 +69,7 @@ pub const Document = struct {
     pub fn deinit(self: *Document) void {
         self.nodes.deinit(self.allocator);
         self.anchors.deinit();
+        self.aliases.deinit(self.allocator);
         self.arena.deinit();
     }
 
@@ -80,6 +89,12 @@ pub const Document = struct {
 
     pub fn resolveAnchor(self: *const Document, name: []const u8) ?NodeId {
         return self.anchors.get(name);
+    }
+
+    /// The node that the alias node `id` means. An alias that was added by hand
+    /// means the last node with its name.
+    pub fn aliasTarget(self: *const Document, id: NodeId) ?NodeId {
+        return self.aliases.get(id) orelse self.resolveAnchor(self.node(id).a);
     }
 };
 
@@ -167,7 +182,8 @@ pub const Composer = struct {
                 .stream_start => {},
                 .stream_end => break,
                 .doc_start => {
-                    const doc = Document.init(self.allocator);
+                    var doc = Document.init(self.allocator);
+                    doc.schema = self.options.schema;
                     try self.documents.append(self.allocator, doc);
                     self.current_doc = self.documents.items.len - 1;
                 },
@@ -192,27 +208,29 @@ pub const Composer = struct {
 
         switch (event) {
             .scalar => |s| {
+                const meta = try self.dupeMeta(doc, s.meta);
                 const node_id = try doc.addNode(.{ .s = .{
-                    .meta = .{
-                        .tag = try self.dupeInArena(doc, s.meta.tag),
-                        .anchor = if (s.meta.anchor) |a| try self.dupeInArena(doc, a) else null,
-                    },
+                    .meta = meta,
                     .style = s.style,
                     .v = try self.dupeInArena(doc, s.value),
                 } });
-                if (s.meta.anchor) |anchor| {
-                    try doc.registerAnchor(try self.dupeInArena(doc, anchor), node_id);
-                }
+                if (meta.anchor) |anchor| try doc.registerAnchor(anchor, node_id);
                 return node_id;
             },
             .alias => |name| {
                 // Store alias as special node type for graph preservation
                 const node_id = try doc.addNode(.{ .a = try self.dupeInArena(doc, name) });
+                try doc.aliases.put(self.allocator, node_id, doc.resolveAnchor(name));
                 return node_id;
             },
-            .seq_start => |meta| {
+            .seq_start => |event_meta| {
                 self.limit_checker.pushDepth() catch return error.MaxDepthExceeded;
                 defer self.limit_checker.popDepth();
+
+                const meta = try self.dupeMeta(doc, event_meta);
+                const node_id = try doc.addNode(.{ .q = .{ .meta = meta, .items = &.{} } });
+                // The content can already use the anchor.
+                if (meta.anchor) |anchor| try doc.registerAnchor(anchor, node_id);
 
                 var items: std.ArrayList(NodeId) = .empty;
                 defer items.deinit(self.allocator);
@@ -228,23 +246,17 @@ pub const Composer = struct {
                     try items.append(self.allocator, item_id);
                 }
 
-                const items_slice = try doc.arena.allocator().dupe(NodeId, items.items);
-                const node_id = try doc.addNode(.{ .q = .{
-                    .meta = .{
-                        .tag = try self.dupeInArena(doc, meta.tag),
-                        .anchor = if (meta.anchor) |a| try self.dupeInArena(doc, a) else null,
-                    },
-                    .items = items_slice,
-                } });
-
-                if (meta.anchor) |anchor| {
-                    try doc.registerAnchor(try self.dupeInArena(doc, anchor), node_id);
-                }
+                doc.nodes.items[node_id].q.items = try doc.arena.allocator().dupe(NodeId, items.items);
                 return node_id;
             },
-            .map_start => |meta| {
+            .map_start => |event_meta| {
                 self.limit_checker.pushDepth() catch return error.MaxDepthExceeded;
                 defer self.limit_checker.popDepth();
+
+                const meta = try self.dupeMeta(doc, event_meta);
+                const node_id = try doc.addNode(.{ .m = .{ .meta = meta, .items = &.{} } });
+                // The content can already use the anchor.
+                if (meta.anchor) |anchor| try doc.registerAnchor(anchor, node_id);
 
                 var items: std.ArrayList(KVPair) = .empty;
                 defer items.deinit(self.allocator);
@@ -280,24 +292,20 @@ pub const Composer = struct {
                     try items.append(self.allocator, KVPair{ .k = key_id, .v = val_id });
                 }
 
-                const items_slice = try doc.arena.allocator().dupe(KVPair, items.items);
-                const node_id = try doc.addNode(.{ .m = .{
-                    .meta = .{
-                        .tag = try self.dupeInArena(doc, meta.tag),
-                        .anchor = if (meta.anchor) |a| try self.dupeInArena(doc, a) else null,
-                    },
-                    .items = items_slice,
-                } });
-
-                if (meta.anchor) |anchor| {
-                    try doc.registerAnchor(try self.dupeInArena(doc, anchor), node_id);
-                }
+                doc.nodes.items[node_id].m.items = try doc.arena.allocator().dupe(KVPair, items.items);
                 return node_id;
             },
             // Not a node: the events are not nested properly. Taking it for an
             // empty scalar would never end after `.stream_end`.
             else => return error.ParseFailed,
         }
+    }
+
+    fn dupeMeta(self: *Self, doc: *Document, meta: parser.NodeMeta) ComposerError!NodeMeta {
+        return .{
+            .tag = try self.dupeInArena(doc, meta.tag),
+            .anchor = if (meta.anchor) |a| try self.dupeInArena(doc, a) else null,
+        };
     }
 
     fn dupeInArena(self: *Self, doc: *Document, s: []const u8) ![]const u8 {
@@ -323,20 +331,24 @@ pub const Composer = struct {
     }
 
     /// Enforce ParseOptions.unique_keys for scalar mapping keys. Two keys are
-    /// duplicates when they have the same *content* and are both strings or
-    /// both not strings: `a` and "a" are the same key, but `1` (an integer) and
-    /// "1" (a string) are not. Non-scalar (collection/alias) keys are not
-    /// deduplicated. Returns error.DuplicateKey on a repeated key.
+    /// duplicates when they are both strings or both not strings, and have the
+    /// same value: `a` and "a", or `1` and `0x1` are the same key, but `1` and
+    /// "1" are not. An alias counts as the scalar that it means. Collections as
+    /// keys are not compared. Returns error.DuplicateKey on a repeated key.
     fn checkDuplicateKey(self: *Self, doc: *Document, key_id: NodeId, seen: *SeenKeys) ComposerError!void {
-        const key = switch (doc.node(key_id).*) {
+        const id = switch (doc.node(key_id).*) {
+            .a => doc.aliasTarget(key_id) orelse return,
+            else => key_id,
+        };
+        const key = switch (doc.node(id).*) {
             .s => |s| s,
             else => return, // only scalar keys are deduplicated
         };
-        const gop = try seen.getOrPut(key.v);
+        const identity = try resolver.keyIdentity(doc.arena.allocator(), doc.schema, key.meta.tag, key.style, key.v);
+        const gop = try seen.getOrPut(identity.text);
         if (!gop.found_existing) gop.value_ptr.* = .{};
 
-        const is_string = resolver.resolvesToString(self.options.schema, key.meta.tag, key.style, key.v);
-        const already_seen = if (is_string) &gop.value_ptr.string else &gop.value_ptr.typed;
+        const already_seen = if (identity.is_string) &gop.value_ptr.string else &gop.value_ptr.typed;
         if (already_seen.*) {
             self.last_error_name = "duplicate key";
             return error.DuplicateKey;

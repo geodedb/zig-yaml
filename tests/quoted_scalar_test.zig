@@ -239,7 +239,6 @@ test "ENG-8166: JSON output refuses two keys with the same text" {
         "{1: a, \"1\": b}",
         "{null: a, \"null\": b}",
         "{true: a, 'true': b}",
-        "{0x1: a, 1: b}",
         "{1.5: a, '1.5': b}",
         "{x: {1: a, \"1\": b}}",
         "{99999999999999999999: a, '99999999999999999999': b}",
@@ -286,15 +285,12 @@ test "ENG-8166: a number with two signs is a string" {
             try expectString(schema, out, text);
         }
     }
-    // `!!int` keeps the text of what it cannot read as an i64.
+    // ENG-8176: before, `!!int` kept the text of what it could not read.
     for (texts) |text| {
         const input = try std.fmt.allocPrint(allocator, "!!int {s}", .{text});
         defer allocator.free(input);
-        const value = try load(input, .core);
-        defer yaml.freeValue(allocator, &value);
         errdefer std.debug.print("text: {s}\n", .{text});
-        try testing.expectEqualStrings("big_int", @tagName(value));
-        try testing.expectEqualStrings(text, value.big_int);
+        try testing.expectError(error.InvalidTaggedScalar, load(input, .core));
     }
     try expectResolved(.core, "[-9223372036854775808, !!int -9223372036854775807]", "{\"d\":[[-9223372036854775808,-9223372036854775807]]}");
 }

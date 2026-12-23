@@ -7,6 +7,7 @@
 const std = @import("std");
 const resolver = @import("resolver.zig");
 const float_text = @import("float_text.zig");
+const integer = @import("integer.zig");
 
 /// Collection formatting style
 pub const CollectionStyle = enum {
@@ -54,6 +55,9 @@ const byte_order_mark = "\xEF\xBB\xBF";
 
 pub const EmitError = error{
     OutOfMemory,
+    /// The text of a `big_int` is not `-?(0|[1-9][0-9]*)`. Values from
+    /// `resolveToValue` always are.
+    InvalidInteger,
 };
 
 pub fn dumpAll(allocator: std.mem.Allocator, docs: []const resolver.Value, opts: EmitOptions) EmitError![]u8 {
@@ -116,7 +120,11 @@ const Emitter = struct {
                 const str = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
                 try self.write(str);
             },
-            .big_int => |s| try self.write(s),
+            .big_int => |s| {
+                // The text could otherwise bring nodes of its own.
+                if (!integer.isDecimal(s)) return error.InvalidInteger;
+                try self.write(s);
+            },
             .float => |f| try self.emitFloat(f),
             .inf_pos => try self.write(".inf"),
             .inf_neg => try self.write("-.inf"),

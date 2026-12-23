@@ -8,6 +8,7 @@ const std = @import("std");
 const resolver = @import("resolver.zig");
 const composer = @import("composer.zig");
 const float_text = @import("float_text.zig");
+const integer = @import("integer.zig");
 
 /// Serialize resolved values to compact JSON: {"d":[ ... ]}
 /// Maps are encoded as {"@":[[k,v],...]}
@@ -58,6 +59,7 @@ fn writeValue(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), val: res
             try buffer.appendSlice(allocator, str);
         },
         .big_int => |s| {
+            if (!integer.isDecimal(s)) return error.InvalidInteger;
             try buffer.append(allocator, '"');
             try buffer.appendSlice(allocator, s);
             try buffer.append(allocator, '"');
@@ -98,28 +100,26 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
 
     switch (node.*) {
         .s => |s| {
-            try buffer.appendSlice(allocator, "{\"k\":\"s\",\"t\":\"");
+            try buffer.appendSlice(allocator, "{\"k\":\"s\",\"t\":");
             // For non-specific tags, infer the canonical tag from the value
             const tag = if (isNonSpecificTag(s.meta.tag))
-                inferScalarTag(s.meta.tag, s.style, s.v, .core)
+                inferScalarTag(s.meta.tag, s.style, s.v, doc.schema)
             else
                 compressTag(s.meta.tag);
-            try buffer.appendSlice(allocator, tag);
-            try buffer.appendSlice(allocator, "\",\"v\":");
+            try writeJsonString(allocator, buffer, tag);
+            try buffer.appendSlice(allocator, ",\"v\":");
             try writeJsonString(allocator, buffer, s.v);
             if (s.meta.anchor) |anchor| {
-                try buffer.appendSlice(allocator, ",\"a\":\"");
-                try buffer.appendSlice(allocator, anchor);
-                try buffer.append(allocator, '"');
+                try buffer.appendSlice(allocator, ",\"a\":");
+                try writeJsonString(allocator, buffer, anchor);
             }
             try buffer.append(allocator, '}');
         },
         .q => |q| {
             try buffer.appendSlice(allocator, "{\"k\":\"q\"");
             if (q.meta.anchor) |anchor| {
-                try buffer.appendSlice(allocator, ",\"a\":\"");
-                try buffer.appendSlice(allocator, anchor);
-                try buffer.append(allocator, '"');
+                try buffer.appendSlice(allocator, ",\"a\":");
+                try writeJsonString(allocator, buffer, anchor);
             }
             try buffer.appendSlice(allocator, ",\"i\":[");
             for (q.items, 0..) |item_id, i| {
@@ -131,9 +131,8 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
         .m => |m| {
             try buffer.appendSlice(allocator, "{\"k\":\"m\"");
             if (m.meta.anchor) |anchor| {
-                try buffer.appendSlice(allocator, ",\"a\":\"");
-                try buffer.appendSlice(allocator, anchor);
-                try buffer.append(allocator, '"');
+                try buffer.appendSlice(allocator, ",\"a\":");
+                try writeJsonString(allocator, buffer, anchor);
             }
             try buffer.appendSlice(allocator, ",\"i\":[");
             for (m.items, 0..) |item, i| {
@@ -147,9 +146,9 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
             try buffer.appendSlice(allocator, "]}");
         },
         .a => |alias_name| {
-            try buffer.appendSlice(allocator, "{\"k\":\"*\",\"r\":\"");
-            try buffer.appendSlice(allocator, alias_name);
-            try buffer.appendSlice(allocator, "\"}");
+            try buffer.appendSlice(allocator, "{\"k\":\"*\",\"r\":");
+            try writeJsonString(allocator, buffer, alias_name);
+            try buffer.append(allocator, '}');
         },
     }
 }
@@ -176,10 +175,6 @@ fn writeJsonString(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), s: 
 
 /// Compress standard YAML tags to short form
 fn compressTag(tag: []const u8) []const u8 {
-    if (std.mem.eql(u8, tag, "tag:yaml.org,2002:null") or std.mem.eql(u8, tag, "!")) {
-        // For non-specific tag, determine type from context (done elsewhere)
-        // Return as-is for now
-    }
     if (std.mem.eql(u8, tag, "tag:yaml.org,2002:null")) return "!!null";
     if (std.mem.eql(u8, tag, "tag:yaml.org,2002:bool")) return "!!bool";
     if (std.mem.eql(u8, tag, "tag:yaml.org,2002:int")) return "!!int";

@@ -7,6 +7,7 @@
 const std = @import("std");
 const resolver = @import("resolver.zig");
 const float_text = @import("float_text.zig");
+const integer = @import("integer.zig");
 
 pub const Value = resolver.Value;
 
@@ -21,6 +22,9 @@ pub const JsonError = error{
     OutOfMemory,
     /// NaN and Infinity cannot be represented in JSON
     InvalidFloat,
+    /// The text of a `big_int` is not `-?(0|[1-9][0-9]*)`. Values from
+    /// `resolveToValue` always are.
+    InvalidInteger,
     /// A non-scalar (sequence/mapping) or non-finite map key cannot be
     /// represented as a JSON object key. Returned instead of silently
     /// collapsing distinct complex keys onto one placeholder key.
@@ -117,7 +121,7 @@ const JsonWriter = struct {
             .null => try self.writeRaw("null"),
             .bool => |b| try self.writeRaw(if (b) "true" else "false"),
             .int => |i| try self.writeInt(i),
-            .big_int => |s| try self.writeRaw(s),
+            .big_int => |s| try self.writeBigInt(s),
             .float => |f| try self.writeFloat(f),
             .inf_pos, .inf_neg, .nan => return error.InvalidFloat,
             .str => |s| try self.writeString(s),
@@ -134,6 +138,12 @@ const JsonWriter = struct {
         var buf: [32]u8 = undefined;
         const formatted = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return error.OutOfMemory;
         try self.output.appendSlice(self.allocator, formatted);
+    }
+
+    /// The text could otherwise bring members of its own into the output.
+    fn writeBigInt(self: *JsonWriter, text: []const u8) !void {
+        if (!integer.isDecimal(text)) return error.InvalidInteger;
+        try self.writeRaw(text);
     }
 
     fn writeFloat(self: *JsonWriter, f: f64) !void {
@@ -258,7 +268,11 @@ const JsonWriter = struct {
                 try self.output.append(self.allocator, '"');
             },
             // A big integer is still a scalar with a unique textual form.
-            .big_int => |s| try self.writeString(s),
+            .big_int => |s| {
+                try self.output.append(self.allocator, '"');
+                try self.writeBigInt(s);
+                try self.output.append(self.allocator, '"');
+            },
             // Sequence/mapping keys and non-finite floats have no faithful JSON
             // key representation; refuse rather than collide distinct keys.
             else => return error.UnsupportedKey,
