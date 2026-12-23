@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behavior change:** a literal (`|`) or folded (`>`) block scalar keeps its
   last line break, as YAML 1.2.2 section 8.1.1.2 requires (ENG-8168). Before,
   it was always removed. Use `|-` or `>-` to remove it.
+- **Behavior change:** `!!float 3` is the float 3, and `!!float x` returns the new
+  `error.InvalidTaggedScalar` from `resolveToValue` (ENG-8168). Before, both gave
+  an empty string.
 
 ### Fixed
 

@@ -33,6 +33,8 @@ pub const ResolveError = error{
     MaxDepthExceeded,
     MaxNodesExceeded,
     MaxExpansionExceeded,
+    /// The text of a scalar does not match its explicit tag (`!!float x`)
+    InvalidTaggedScalar,
     OutOfMemory,
 };
 
@@ -179,7 +181,7 @@ const Resolver = struct {
             return Value{ .big_int = try self.allocator.dupe(u8, value) };
         }
         if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:float")) {
-            return parseFloat(value) orelse Value{ .str = "" };
+            return parseFloat(value) orelse parseIntegralFloat(value) orelse error.InvalidTaggedScalar;
         }
         if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:str")) {
             return Value{ .str = try self.allocator.dupe(u8, value) };
@@ -514,6 +516,13 @@ fn parseInt(value: []const u8) ?i64 {
 
     // Decimal
     return parseMagnitude(s, 10, signed.negative);
+}
+
+/// Decimal digits with an optional sign, which `!!float` makes a float.
+fn parseIntegralFloat(value: []const u8) ?Value {
+    const signed = splitSign(value) orelse return null;
+    for (signed.digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return Value{ .float = std.fmt.parseFloat(f64, value) catch return null };
 }
 
 fn parseStdFloat(value: []const u8) ?f64 {

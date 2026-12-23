@@ -144,6 +144,7 @@ pub const ResolveError = error{
     MaxDepthExceeded,
     MaxNodesExceeded,
     MaxExpansionExceeded,
+    InvalidTaggedScalar,
     OutOfMemory,
 };
 

@@ -564,6 +564,9 @@ pub const Value = union(enum) {
 /// the larger of `o.max_bytes` and `o.max_scalar_bytes` (returns
 /// error.MaxExpansionExceeded), which together defeat alias-amplification
 /// (billion-laughs) attacks.
+///
+/// A scalar tagged `!!float` whose text is not a number returns
+/// error.InvalidTaggedScalar.
 pub fn resolveToValue(a: std.mem.Allocator, doc: *const Document, o: ParseOptions) !Value {
     const inner_opts = parser_mod.ParseOptions{
         .schema = convertSchema(o.schema),

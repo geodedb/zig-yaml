@@ -393,3 +393,23 @@ test "ENG-8168: comptime parser reads quoted scalars with syntax in them" {
     try testing.expectEqualStrings("null", map.get("n").?.asString().?);
     try testing.expectEqual(1, map.get("m").?.asInt().?);
 }
+
+test "ENG-8168: a scalar tagged !!float is a float or an error" {
+    try expectTexts(&.{
+        .{ .input = "[!!float 3, !!float \"-7\", !!float +0, !!float 1.5, !!float 1e3]", .expected = "{\"d\":[[3,-7,0,1.5,1000]]}" },
+        .{ .input = "!!float 100000000000000000000", .expected = "{\"d\":[1e20]}" },
+        .{ .input = "[!!float .inf, !!float -.INF, !!float .nan]", .expected = "{\"d\":[[\".inf\",\"-.inf\",\".nan\"]]}" },
+    });
+    const value = try load("!!float 3", .core);
+    try testing.expectEqual(@as(f64, 3), value.float);
+
+    const allocator = testing.allocator;
+    for (all_schemas) |schema| {
+        for ([_][]const u8{ "x", "''", "--3", "0x10", "1_0", "3 4", "inf" }) |text| {
+            const input = try std.fmt.allocPrint(allocator, "- a\n- !!float {s}\n", .{text});
+            defer allocator.free(input);
+            errdefer std.debug.print("schema {s}, input: {s}\n", .{ @tagName(schema), input });
+            try testing.expectError(error.InvalidTaggedScalar, load(input, schema));
+        }
+    }
+}
