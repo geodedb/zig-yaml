@@ -233,6 +233,32 @@ test "ENG-8166: JSON output keeps quoted scalars as strings" {
     try testing.expectEqualStrings("{\"version\":\"1.10\",\"port\":8080,\"zip\":\"01234\",\"none\":\"null\"}", json);
 }
 
+test "ENG-8166: JSON output refuses two keys with the same text" {
+    const allocator = testing.allocator;
+    for ([_][]const u8{
+        "{1: a, \"1\": b}",
+        "{null: a, \"null\": b}",
+        "{true: a, 'true': b}",
+        "{0x1: a, 1: b}",
+        "{1.5: a, '1.5': b}",
+        "{x: {1: a, \"1\": b}}",
+        "{99999999999999999999: a, '99999999999999999999': b}",
+    }) |input| {
+        const value = try load(input, .core);
+        defer yaml.freeValue(allocator, &value);
+        errdefer std.debug.print("input: {s}\n", .{input});
+        try testing.expectError(error.DuplicateKey, yaml.toJson(allocator, value, .{}));
+        try testing.expectError(error.DuplicateKey, yaml.toJsonArray(allocator, &.{value}, .{ .pretty = true }));
+    }
+
+    // The same key in different mappings, and keys that only look alike.
+    const value = try load("{a: {a: 1}, b: {a: 2}, A: 3, 'a ': 4, \"\\n\": 5, '\\n': 6}", .core);
+    defer yaml.freeValue(allocator, &value);
+    const json = try yaml.toJson(allocator, value, .{});
+    defer allocator.free(json);
+    try testing.expectEqualStrings("{\"a\":{\"a\":1},\"b\":{\"a\":2},\"A\":3,\"a \":4,\"\\n\":5,\"\\\\n\":6}", json);
+}
+
 test "ENG-8166: a number with two signs is a string" {
     const allocator = testing.allocator;
     const texts = [_][]const u8{

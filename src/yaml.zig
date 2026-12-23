@@ -739,6 +739,8 @@ pub const JsonOptions = json_mod.JsonOptions;
 
 /// Convert a resolved YAML value to JSON string.
 /// NaN and Infinity values will return error.InvalidFloat since JSON doesn't support them.
+/// Two keys of a mapping with the same text in JSON, such as `1` and `"1"`,
+/// return error.DuplicateKey.
 pub fn toJson(a: std.mem.Allocator, value: Value, options: JsonOptions) ![]u8 {
     const inner_value = convertValueToInner(value);
     return try json_mod.toJson(a, inner_value, options);

@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tag the value (`!!int "8080"`), or convert the string themselves.
 - `unique_keys` no longer reports `1` and `"1"` in one mapping as duplicates:
   the first is an integer, the second a string (ENG-8166).
+- **Behavior change:** `toJson` and `toJsonArray` return `error.DuplicateKey`
+  when two keys of a mapping have the same text in JSON, such as `1` and `"1"`,
+  or `0x1` and `1`. Before, they wrote the key twice (ENG-8166).
 
 ### Fixed
 

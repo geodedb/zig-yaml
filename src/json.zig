@@ -24,6 +24,9 @@ pub const JsonError = error{
     /// represented as a JSON object key. Returned instead of silently
     /// collapsing distinct complex keys onto one placeholder key.
     UnsupportedKey,
+    /// Two keys of a mapping have the same text in JSON, where every key is a
+    /// string: `1` and `"1"`, `null` and `"null"`, or `0x1` and `1`.
+    DuplicateKey,
 };
 
 /// Convert a YAML value to JSON string
@@ -67,6 +70,23 @@ pub fn toJsonArray(allocator: std.mem.Allocator, values: []const Value, options:
 
     return try writer.toOwnedSlice();
 }
+
+/// A key as written to the output, by position because the output can move.
+const KeyRange = struct { start: usize, end: usize };
+
+const KeyContext = struct {
+    output: []const u8,
+
+    pub fn hash(self: KeyContext, key: KeyRange) u64 {
+        return std.hash_map.hashString(self.output[key.start..key.end]);
+    }
+
+    pub fn eql(self: KeyContext, a: KeyRange, b: KeyRange) bool {
+        return std.mem.eql(u8, self.output[a.start..a.end], self.output[b.start..b.end]);
+    }
+};
+
+const WrittenKeys = std.HashMapUnmanaged(KeyRange, void, KeyContext, std.hash_map.default_max_load_percentage);
 
 const JsonWriter = struct {
     allocator: std.mem.Allocator,
@@ -184,6 +204,9 @@ const JsonWriter = struct {
         }
         self.depth += 1;
 
+        var written_keys: WrittenKeys = .empty;
+        defer written_keys.deinit(self.allocator);
+
         for (items, 0..) |kv, i| {
             if (i > 0) {
                 try self.output.append(self.allocator, ',');
@@ -196,7 +219,11 @@ const JsonWriter = struct {
             }
 
             // JSON keys must be strings
+            const key_start = self.output.items.len;
             try self.writeKeyAsString(kv.k);
+            const key = KeyRange{ .start = key_start, .end = self.output.items.len };
+            const seen = try written_keys.getOrPutContext(self.allocator, key, .{ .output = self.output.items });
+            if (seen.found_existing) return error.DuplicateKey;
             try self.output.append(self.allocator, ':');
             if (self.options.pretty) {
                 try self.output.append(self.allocator, ' ');

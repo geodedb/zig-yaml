@@ -254,6 +254,18 @@ const json = try yaml.toJson(allocator, value, .{
 defer allocator.free(json);
 ```
 
+`toJson` and `toJsonArray` return an error for what JSON cannot represent:
+
+| Error | Cause |
+|-------|-------|
+| `error.InvalidFloat` | NaN or infinity as a value |
+| `error.UnsupportedKey` | A sequence, mapping, NaN or infinity as a key |
+| `error.DuplicateKey` | Two keys of a mapping with the same text in JSON |
+
+Every key is a string in JSON. Keys that `unique_keys` accepts as different can
+therefore have the same text: `1` and `"1"`, `null` and `"null"`, `true` and
+`'true'`, or `0x1` and `1`.
+
 ## Comptime Parsing
 
 Parse YAML at compile time for embedded configuration.
@@ -312,7 +324,7 @@ try yaml.writeError(stderr, err);
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `schema` | Schema | .core | Schema for type resolution |
-| `unique_keys` | bool | true | Reject duplicate keys |
+| `unique_keys` | bool | true | Reject duplicate keys; `1` and `"1"` are different keys here, but not in `toJson` |
 | `max_bytes` | usize | 8 MB | Maximum input size |
 | `max_depth` | u16 | 200 | Maximum nesting depth |
 | `max_nodes` | u32 | 1,000,000 | Maximum node count |
