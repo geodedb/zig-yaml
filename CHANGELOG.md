@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A number with two signs, such as `--1`, `0x-1` or `1:30.-5`, is a string. Some
+  of them were read as numbers in YAML 1.1 and for `!!int`, and texts such as
+  `--9223372036854775808` crashed `loadAll`, `resolveToValue` and `dumpAll` with
+  an integer overflow (ENG-8166).
 - `debugJsonGraph` and `debug_json.getResolvedTag` report `!!str` for non-plain
   scalars and scalars tagged `!` (ENG-8166).
 - The emitter quotes strings that YAML 1.1 reads as another type, such as `yes`,

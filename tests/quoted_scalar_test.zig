@@ -233,6 +233,46 @@ test "ENG-8166: JSON output keeps quoted scalars as strings" {
     try testing.expectEqualStrings("{\"version\":\"1.10\",\"port\":8080,\"zip\":\"01234\",\"none\":\"null\"}", json);
 }
 
+test "ENG-8166: a number with two signs is a string" {
+    const allocator = testing.allocator;
+    const texts = [_][]const u8{
+        "--9223372036854775808", "-0b-1" ++ "0" ** 63, "-0x-8000000000000000",
+        "-0o-1" ++ "0" ** 21,    "-0-1" ++ "0" ** 21,  "-_-9223372036854775808",
+        "--1",                   "-+1",                "+-1",
+        "++1",                   "0x-1",               "0b+1",
+        "0o-7",                  "_-5",                "--1.5",
+        "+-.5",                  "-+.inf",             "--1:30",
+        "1:-30",                 "1:30.-5",            "1:30.+5",
+    };
+    for (all_schemas) |schema| {
+        for (texts) |text| {
+            errdefer std.debug.print("schema {s}, text: {s}\n", .{ @tagName(schema), text });
+            try expectString(schema, text, text);
+
+            const key_input = try std.fmt.allocPrint(allocator, "? {s}\n: a\n", .{text});
+            defer allocator.free(key_input);
+            const map = try load(key_input, schema);
+            defer yaml.freeValue(allocator, &map);
+            try testing.expectEqualStrings(text, map.map[0].k.str);
+
+            const out = try yaml.dumpAll(allocator, &.{.{ .str = text }}, .{});
+            defer allocator.free(out);
+            try expectString(schema, out, text);
+        }
+    }
+    // `!!int` keeps the text of what it cannot read as an i64.
+    for (texts) |text| {
+        const input = try std.fmt.allocPrint(allocator, "!!int {s}", .{text});
+        defer allocator.free(input);
+        const value = try load(input, .core);
+        defer yaml.freeValue(allocator, &value);
+        errdefer std.debug.print("text: {s}\n", .{text});
+        try testing.expectEqualStrings("big_int", @tagName(value));
+        try testing.expectEqualStrings(text, value.big_int);
+    }
+    try expectResolved(.core, "[-9223372036854775808, !!int -9223372036854775807]", "{\"d\":[[-9223372036854775808,-9223372036854775807]]}");
+}
+
 test "ENG-8166: validation does not coerce a quoted number to an integer" {
     const allocator = testing.allocator;
     const Case = struct { input: []const u8, schema: yaml.ValidationSchema, valid: bool };

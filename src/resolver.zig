@@ -464,41 +464,46 @@ fn parseBool(value: []const u8) ?bool {
     return null;
 }
 
+const Signed = struct { negative: bool, digits: []const u8 };
+
+/// Split off the optional sign of a number. Returns null when nothing or a
+/// second sign follows: `--1` is not a number.
+fn splitSign(value: []const u8) ?Signed {
+    const has_sign = value.len > 0 and (value[0] == '+' or value[0] == '-');
+    const digits = if (has_sign) value[1..] else value;
+    if (digits.len == 0 or digits[0] == '+' or digits[0] == '-') return null;
+    return .{ .negative = has_sign and value[0] == '-', .digits = digits };
+}
+
+/// Parse digits whose sign and prefix were split off already. Refuses a sign,
+/// which std.fmt.parseInt would accept here (`-0x-1`, `-_-1`).
+fn parseMagnitude(digits: []const u8, base: u8, negative: bool) ?i64 {
+    if (digits.len == 0 or digits[0] == '+' or digits[0] == '-') return null;
+    const v = std.fmt.parseInt(i64, digits, base) catch return null;
+    return if (negative) std.math.negate(v) catch null else v;
+}
+
 /// Lenient integer parse used ONLY by the explicit `!!int` tag path, where the
 /// user has explicitly asserted the integer type. It accepts forms the strict
 /// `parseIntCore` (used for schema resolution) deliberately rejects, e.g. a
 /// leading-zero decimal. Do not conflate the two: schema resolution must stay
 /// strict (see GAP-0007), while `!!int` honors the user's assertion.
 fn parseInt(value: []const u8) ?i64 {
-    if (value.len == 0) return null;
-
-    var s = value;
-    var negative = false;
-
-    if (s[0] == '+') {
-        s = s[1..];
-    } else if (s[0] == '-') {
-        negative = true;
-        s = s[1..];
-    }
-
-    if (s.len == 0) return null;
+    const signed = splitSign(value) orelse return null;
+    const s = signed.digits;
 
     // Octal: 0o...
     if (s.len > 2 and s[0] == '0' and (s[1] == 'o' or s[1] == 'O')) {
-        const v = std.fmt.parseInt(i64, s[2..], 8) catch return null;
-        return if (negative) -v else v;
+        return parseMagnitude(s[2..], 8, signed.negative);
     }
 
     // Hex: 0x...
     if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
-        const v = std.fmt.parseInt(i64, s[2..], 16) catch return null;
-        return if (negative) -v else v;
+        return parseMagnitude(s[2..], 16, signed.negative);
     }
 
     // Decimal
-    const v = std.fmt.parseInt(i64, s, 10) catch return null;
-    return if (negative) -v else v;
+    return parseMagnitude(s, 10, signed.negative);
 }
 
 fn parseStdFloat(value: []const u8) ?f64 {
@@ -523,7 +528,7 @@ const IntResult = union(enum) { int: i64, big };
 
 fn applySign(neg: bool, parsed: std.fmt.ParseIntError!i64) ?IntResult {
     if (parsed) |v| {
-        return IntResult{ .int = if (neg) -v else v };
+        return IntResult{ .int = if (neg) std.math.negate(v) catch return .big else v };
     } else |err| return switch (err) {
         error.Overflow => IntResult.big,
         error.InvalidCharacter => null,
@@ -641,42 +646,28 @@ fn parseBool11(value: []const u8) ?bool {
 
 /// Parse YAML 1.1 integers (decimal, 0-prefix octal, 0x hex, 0b binary, sexagesimal)
 fn parseInt11(value: []const u8) ?i64 {
-    if (value.len == 0) return null;
-
-    var s = value;
-    var negative = false;
-
-    if (s[0] == '+') {
-        s = s[1..];
-    } else if (s[0] == '-') {
-        negative = true;
-        s = s[1..];
-    }
-
-    if (s.len == 0) return null;
+    const signed = splitSign(value) orelse return null;
+    const s = signed.digits;
 
     // Check for sexagesimal (contains colons with digits, e.g., 1:30:00)
     if (std.mem.indexOfScalar(u8, s, ':') != null) {
         const v = parseSexagesimal(s) orelse return null;
-        return if (negative) -v else v;
+        return if (signed.negative) -v else v; // digits only, so v >= 0
     }
 
     // Binary: 0b...
     if (s.len > 2 and s[0] == '0' and (s[1] == 'b' or s[1] == 'B')) {
-        const v = std.fmt.parseInt(i64, s[2..], 2) catch return null;
-        return if (negative) -v else v;
+        return parseMagnitude(s[2..], 2, signed.negative);
     }
 
     // Octal: 0o... (YAML 1.2 style)
     if (s.len > 2 and s[0] == '0' and (s[1] == 'o' or s[1] == 'O')) {
-        const v = std.fmt.parseInt(i64, s[2..], 8) catch return null;
-        return if (negative) -v else v;
+        return parseMagnitude(s[2..], 8, signed.negative);
     }
 
     // Hex: 0x...
     if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
-        const v = std.fmt.parseInt(i64, s[2..], 16) catch return null;
-        return if (negative) -v else v;
+        return parseMagnitude(s[2..], 16, signed.negative);
     }
 
     // Octal: 0... (YAML 1.1 style - leading zero)
@@ -685,8 +676,7 @@ fn parseInt11(value: []const u8) ?i64 {
         for (s[1..]) |c| {
             if (c < '0' or c > '7') return null; // Not valid octal
         }
-        const v = std.fmt.parseInt(i64, s, 8) catch return null;
-        return if (negative) -v else v;
+        return parseMagnitude(s, 8, signed.negative);
     }
 
     // Decimal (may contain underscores for readability in YAML 1.1)
@@ -698,8 +688,7 @@ fn parseInt11(value: []const u8) ?i64 {
         buf[buf_len] = c;
         buf_len += 1;
     }
-    const v = std.fmt.parseInt(i64, buf[0..buf_len], 10) catch return null;
-    return if (negative) -v else v;
+    return parseMagnitude(buf[0..buf_len], 10, signed.negative);
 }
 
 /// Parse sexagesimal integer (base 60): 1:30:00 = 1*3600 + 30*60 + 0 = 5400.
@@ -753,6 +742,7 @@ fn parseSexagesimalFloat(value: []const u8) ?f64 {
 
     // Add fractional part if present
     if (frac_part) |fp| {
+        for (fp) |c| if (!std.ascii.isDigit(c)) return null; // no sign, exponent or `inf`
         const frac = std.fmt.parseFloat(f64, fp) catch return null;
         var divisor: f64 = 1.0;
         for (0..fp.len) |_| {
