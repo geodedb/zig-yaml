@@ -1592,7 +1592,8 @@ pub const Scanner = struct {
             .strip => while (result.items.len > 0 and result.items[result.items.len - 1] == '\n') {
                 _ = result.pop();
             },
-            .clip => {},
+            // Without a break there is nothing to keep: the input ended.
+            .clip => if (result.items.len > 0 and trailing_newlines > 0) try result.append(self.allocator, '\n'),
             .keep => for (0..trailing_newlines) |_| try result.append(self.allocator, '\n'),
         }
         const val = try self.own(try result.toOwnedSlice(self.allocator));

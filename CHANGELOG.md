@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behavior change:** aliases and `%TAG` prefixes may add at most
   `max(max_bytes, max_scalar_bytes)` bytes. `resolveToValue` can return the new
   `error.MaxExpansionExceeded` (ENG-8167).
+- **Behavior change:** a literal (`|`) or folded (`>`) block scalar keeps its
+  last line break, as YAML 1.2.2 section 8.1.1.2 requires (ENG-8168). Before,
+  it was always removed. Use `|-` or `>-` to remove it.
 
 ### Fixed
 

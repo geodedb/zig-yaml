@@ -344,3 +344,23 @@ test "ENG-8168: an indentation indicator counts from the parent node" {
         .{ .input = "--- |1-\n  x\n", .expected = "{\"d\":[\" x\"]}" },
     });
 }
+
+test "ENG-8168: a clipped block scalar keeps its last line break" {
+    try expectTexts(&.{
+        .{ .input = "|\n  a\n", .expected = "{\"d\":[\"a\\n\"]}" },
+        .{ .input = ">\n  a\n  b\n", .expected = "{\"d\":[\"a b\\n\"]}" },
+        .{ .input = "|\n  a\n\n\n", .expected = "{\"d\":[\"a\\n\"]}" },
+        .{ .input = "|\r\n  a\r\n  b\r\n", .expected = "{\"d\":[\"a\\nb\\n\"]}" },
+        .{ .input = "a: |\n  x\nb: >\n  y\n\nc: z\n", .expected = "{\"d\":[{\"@\":[[\"a\",\"x\\n\"],[\"b\",\"y\\n\"],[\"c\",\"z\"]]}]}" },
+        // YAML test suite M6YH
+        .{ .input = "- |\n x\n-\n foo: bar\n-\n - 42\n", .expected = "{\"d\":[[\"x\\n\",{\"@\":[[\"foo\",\"bar\"]]},[42]]]}" },
+        // No line break in the input, none in the value
+        .{ .input = "|\n  a", .expected = "{\"d\":[\"a\"]}" },
+        .{ .input = "|\n", .expected = "{\"d\":[\"\"]}" },
+        // The other indicators
+        .{ .input = "|-\n  a\n", .expected = "{\"d\":[\"a\"]}" },
+        .{ .input = ">-\n  a\n\n", .expected = "{\"d\":[\"a\"]}" },
+        .{ .input = "|+\n  a\n", .expected = "{\"d\":[\"a\\n\"]}" },
+        .{ .input = "|+\n  a\n\n", .expected = "{\"d\":[\"a\\n\\n\"]}" },
+    });
+}
