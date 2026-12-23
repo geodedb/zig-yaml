@@ -126,6 +126,10 @@ pub const Composer = struct {
     // mapping stays valid while deeper mappings grow this pool.
     key_set_pool: std.ArrayList(*SeenKeys),
 
+    /// The identities of the scalars that aliases as keys mean, for the current
+    /// document. Many aliases to a long number would copy it many times.
+    alias_key_identities: std.AutoHashMapUnmanaged(NodeId, resolver.KeyIdentity),
+
     // Error tracking
     last_error_line: u32,
     last_error_col: u32,
@@ -142,6 +146,7 @@ pub const Composer = struct {
             .documents = .empty,
             .current_doc = null,
             .key_set_pool = .empty,
+            .alias_key_identities = .empty,
             .last_error_line = 0,
             .last_error_col = 0,
             .last_error_name = "",
@@ -155,6 +160,7 @@ pub const Composer = struct {
             self.allocator.destroy(set);
         }
         self.key_set_pool.deinit(self.allocator);
+        self.alias_key_identities.deinit(self.allocator);
         for (self.documents.items) |*doc| {
             doc.deinit();
         }
@@ -184,6 +190,7 @@ pub const Composer = struct {
                 .doc_start => {
                     var doc = Document.init(self.allocator);
                     doc.schema = self.options.schema;
+                    self.alias_key_identities.clearRetainingCapacity();
                     try self.documents.append(self.allocator, doc);
                     self.current_doc = self.documents.items.len - 1;
                 },
@@ -344,7 +351,10 @@ pub const Composer = struct {
             .s => |s| s,
             else => return, // only scalar keys are deduplicated
         };
-        const identity = try resolver.keyIdentity(doc.arena.allocator(), doc.schema, key.meta.tag, key.style, key.v);
+        const known = if (id != key_id) self.alias_key_identities.get(id) else null;
+        const identity = known orelse
+            try resolver.keyIdentity(doc.arena.allocator(), doc.schema, key.meta.tag, key.style, key.v);
+        if (id != key_id and known == null) try self.alias_key_identities.put(self.allocator, id, identity);
         const gop = try seen.getOrPut(identity.text);
         if (!gop.found_existing) gop.value_ptr.* = .{};
 

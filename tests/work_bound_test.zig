@@ -279,3 +279,17 @@ test "ENG-8167: Scanner.init leaks nothing when an allocation fails" {
     }
     try testing.expect(fail_index > 0);
 }
+
+test "ENG-8176: aliases as keys do not copy the number that they mean" {
+    const allocator = testing.allocator;
+    const input = try repeated("- &a +" ++ "9" ** 4096 ++ "\n", "- {*a : 1}\n", 24 * 1024);
+    defer allocator.free(input);
+    var counter = testing.FailingAllocator.init(allocator, .{});
+    const docs = try yaml.loadAll(counter.allocator(), input, .{});
+    defer {
+        for (docs) |*d| d.deinit();
+        counter.allocator().free(docs);
+    }
+    // 1800 copies would take 7 MiB.
+    try testing.expect(counter.allocated_bytes <= 3 * 1024 * 1024);
+}
