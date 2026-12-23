@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   breaks were lost (ENG-8168).
 - `loadAll` and the streaming parser no longer leak memory when an allocation
   fails (ENG-8168).
+- The indentation indicator of a block scalar counts from the parent node and not
+  from its line. In `- a: |2` the scalar took the following keys as its text
+  (ENG-8168).
 - The parser gave empty documents without end for inputs such as `]`
   (ENG-8167).
 - Many `...` lines overflowed the native stack and crashed (ENG-8167).

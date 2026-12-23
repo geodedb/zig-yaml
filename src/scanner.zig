@@ -1495,25 +1495,14 @@ pub const Scanner = struct {
                 return error.InvalidBlockScalarHeader;
             }
         }
-        // Calculate header line's indentation (for explicit indent indicator)
-        // We need to find how many leading spaces the header line had
-        var header_line_indent: u32 = 0;
-        if (start_pos > 0) {
-            var line_start = start_pos - 1;
-            while (line_start > 0 and self.input[line_start] != '\n') line_start -= 1;
-            if (self.input[line_start] == '\n') line_start += 1;
-            while (line_start < start_pos and self.input[line_start] == ' ') {
-                header_line_indent += 1;
-                line_start += 1;
-            }
-        }
-
         if (self.pos < self.input.len and (self.input[self.pos] == '\n' or self.input[self.pos] == '\r')) self.advanceLine();
         var content_indent: u32 = 0;
-        // If explicit indent is given, use header_line_indent + explicit_indent
+        // An explicit indicator counts from the indentation of the parent node
+        // (YAML 1.2.2, 8.1.1.1), which is 0 for a root scalar. In `- a: |2` the
+        // parent is the mapping, not the line.
         // Otherwise, auto-detect from first non-empty content line
         if (explicit_indent) |ei| {
-            content_indent = header_line_indent + ei;
+            content_indent = @as(u32, @intCast(@max(0, self.indent))) + ei;
         } else {
             // Auto-detect content indent from first non-empty line
             // Also track max whitespace in leading blank lines (must not exceed content indent)

@@ -324,3 +324,23 @@ test "ENG-8166: comptime parser keeps quoted scalars as strings" {
     try testing.expectEqualStrings("true", root.get("b").?.asString().?);
     try testing.expectEqual(@as(?i64, 8080), root.get("c").?.asInt());
 }
+
+const TextCase = struct { input: []const u8, expected: []const u8 };
+
+fn expectTexts(cases: []const TextCase) !void {
+    for (cases) |case| {
+        errdefer std.debug.print("input: {f}\n", .{std.json.fmt(case.input, .{})});
+        try expectResolved(.core, case.input, case.expected);
+    }
+}
+
+test "ENG-8168: an indentation indicator counts from the parent node" {
+    try expectTexts(&.{
+        .{ .input = "- a: |2-\n    x\n  b: 1\n", .expected = "{\"d\":[[{\"@\":[[\"a\",\"x\"],[\"b\",1]]}]]}" },
+        .{ .input = "- - |1-\n    x\n", .expected = "{\"d\":[[[\" x\"]]]}" },
+        .{ .input = "a:\n  |2-\n   x\n", .expected = "{\"d\":[{\"@\":[[\"a\",\" x\"]]}]}" },
+        .{ .input = "a: |2-\n    x\n", .expected = "{\"d\":[{\"@\":[[\"a\",\"  x\"]]}]}" },
+        .{ .input = "a:\n  b: |2-\n     x\n", .expected = "{\"d\":[{\"@\":[[\"a\",{\"@\":[[\"b\",\" x\"]]}]]}]}" },
+        .{ .input = "--- |1-\n  x\n", .expected = "{\"d\":[\" x\"]}" },
+    });
+}
