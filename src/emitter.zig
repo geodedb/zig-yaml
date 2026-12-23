@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const resolver = @import("resolver.zig");
+const float_text = @import("float_text.zig");
 
 /// Collection formatting style
 pub const CollectionStyle = enum {
@@ -21,7 +22,8 @@ pub const CollectionStyle = enum {
 pub const QuoteStyle = enum {
     /// Quote only when necessary (default)
     minimal,
-    /// Always use single quotes
+    /// Use single quotes, but double quotes for strings with control characters
+    /// (such as line breaks), which only double quotes can represent
     single,
     /// Always use double quotes
     double,
@@ -110,11 +112,7 @@ const Emitter = struct {
                 try self.write(str);
             },
             .big_int => |s| try self.write(s),
-            .float => |f| {
-                var buf: [64]u8 = undefined;
-                const str = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
-                try self.write(str);
-            },
+            .float => |f| try self.emitFloat(f),
             .inf_pos => try self.write(".inf"),
             .inf_neg => try self.write("-.inf"),
             .nan => try self.write(".nan"),
@@ -122,6 +120,16 @@ const Emitter = struct {
             .seq => |items| try self.emitSeq(items, indent, inline_first),
             .map => |items| try self.emitMap(items, indent, inline_first),
         }
+    }
+
+    fn emitFloat(self: *Emitter, f: f64) EmitError!void {
+        if (std.math.isNan(f)) return self.write(".nan");
+        if (std.math.isInf(f)) return self.write(if (f > 0) ".inf" else "-.inf");
+        var buf: [float_text.max_len]u8 = undefined;
+        const text = float_text.format(&buf, f);
+        try self.write(text);
+        // Without a point or an exponent it would be read as an integer.
+        if (std.mem.indexOfAny(u8, text, ".e") == null) try self.write(".0");
     }
 
     fn emitString(self: *Emitter, s: []const u8) EmitError!void {
@@ -133,7 +141,12 @@ const Emitter = struct {
                     try self.write(s);
                 }
             },
-            .single => try self.emitSingleQuoted(s),
+            // Single quotes have no escapes, and a line break in them is folded.
+            .single => if (hasControlCharacter(s)) {
+                try self.emitDoubleQuoted(s);
+            } else {
+                try self.emitSingleQuoted(s);
+            },
             .double => try self.emitDoubleQuoted(s),
         }
     }
@@ -346,6 +359,13 @@ const Emitter = struct {
     }
 };
 
+fn hasControlCharacter(s: []const u8) bool {
+    for (s) |c| {
+        if (std.ascii.isControl(c)) return true;
+    }
+    return false;
+}
+
 fn needsQuoting(s: []const u8) bool {
     if (s.len == 0) return true;
 
@@ -375,6 +395,9 @@ fn needsQuoting(s: []const u8) bool {
     {
         return true;
     }
+
+    // `...` ends the document
+    if (std.mem.startsWith(u8, s, "...")) return true;
 
     // Check if it looks like a number
     if (looksLikeNumber(s)) return true;

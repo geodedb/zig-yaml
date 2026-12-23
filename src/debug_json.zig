@@ -7,6 +7,7 @@
 const std = @import("std");
 const resolver = @import("resolver.zig");
 const composer = @import("composer.zig");
+const float_text = @import("float_text.zig");
 
 /// Serialize resolved values to compact JSON: {"d":[ ... ]}
 /// Maps are encoded as {"@":[[k,v],...]}
@@ -62,9 +63,8 @@ fn writeValue(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), val: res
             try buffer.append(allocator, '"');
         },
         .float => |f| {
-            var buf: [64]u8 = undefined;
-            const str = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
-            try buffer.appendSlice(allocator, str);
+            var buf: [float_text.max_len]u8 = undefined;
+            try buffer.appendSlice(allocator, float_text.format(&buf, f));
         },
         .inf_pos => try buffer.appendSlice(allocator, "\".inf\""),
         .inf_neg => try buffer.appendSlice(allocator, "\"-.inf\""),

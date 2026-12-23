@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them were read as numbers in YAML 1.1 and for `!!int`, and texts such as
   `--9223372036854775808` crashed `loadAll`, `resolveToValue` and `dumpAll` with
   an integer overflow (ENG-8166).
+- `dumpAll` and `debugJsonValue` crashed on floats that need more than 64
+  characters in decimal notation, such as `1e300`, and `toJson` returned
+  `error.OutOfMemory` for them. Magnitudes from 1e16 and below 1e-5 are now
+  written with an exponent (ENG-8168).
+- `dumpAll` writes `1.0` as `1.0` and not as `1`, which was read as an integer,
+  and writes infinite and undefined `.float` values as `.inf` and `.nan`
+  (ENG-8168).
+- `dumpAll` quotes strings that start with `...`, and uses double quotes for
+  strings with control characters under `quote_style = .single`, where line
+  breaks were lost (ENG-8168).
 - The parser gave empty documents without end for inputs such as `]`
   (ENG-8167).
 - Many `...` lines overflowed the native stack and crashed (ENG-8167).

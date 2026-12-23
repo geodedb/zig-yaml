@@ -368,3 +368,141 @@ test "roundtrip: hex integer" {
 // that contain resolved aliases. This test is skipped until the resolver
 // properly handles alias memory ownership.
 // test "roundtrip: anchor and alias resolve to same value" - skipped
+
+// =============================================================================
+// ENG-8168: values survive writing and reading
+// =============================================================================
+
+const all_schemas = [_]yaml.Schema{ .failsafe, .json, .core, .yaml11 };
+
+/// Read `text` back and compare it with `expected`.
+fn expectReadsAs(expected: yaml.Value, text: []const u8, schema: yaml.Schema) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("schema {s}, text: {f}\n", .{ @tagName(schema), std.json.fmt(text, .{}) });
+    const opts = yaml.ParseOptions{ .schema = schema };
+    const docs = try yaml.loadAll(allocator, text, opts);
+    defer {
+        for (docs) |*d| d.deinit();
+        allocator.free(docs);
+    }
+    try std.testing.expectEqual(1, docs.len);
+    const actual = try yaml.resolveToValue(allocator, &docs[0], opts);
+    defer yaml.freeValue(allocator, &actual);
+    try std.testing.expect(valuesEqual(expected, actual));
+}
+
+test "ENG-8168: every float is written as a float" {
+    const allocator = std.testing.allocator;
+    const max = std.math.floatMax(f64);
+    const fixed = [_]f64{
+        1.0,                      -1.0,                0.0,   -0.0,   0.1, 100000.0, 1e15,                   1e16,                       1e17,   1e21, 1e22, 123456789012345680.0,
+        1.5e-5,                   1e-7,                1e300, -1e300, max, -max,     std.math.floatMin(f64), std.math.floatTrueMin(f64), 1e-300, 2.5,  1.1,  -1.2345678901234567e-300,
+        -0.000012345678901234567, -1234567890123456.7,
+    };
+    var values: [fixed.len + 1000]f64 = undefined;
+    @memcpy(values[0..fixed.len], &fixed);
+    var prng = std.Random.DefaultPrng.init(8168);
+    for (values[fixed.len..]) |*v| {
+        v.* = 1;
+        while (true) {
+            v.* = @bitCast(prng.random().int(u64));
+            if (std.math.isFinite(v.*)) break;
+        }
+    }
+
+    for (values) |f| {
+        const value = yaml.Value{ .float = f };
+        const text = try yaml.dumpAll(allocator, &.{value}, .{});
+        defer allocator.free(text);
+        for ([_]yaml.Schema{ .json, .core, .yaml11 }) |schema| try expectReadsAs(value, text, schema);
+
+        const json = try yaml.toJson(allocator, value, .{});
+        defer allocator.free(json);
+        try std.testing.expectEqual(f, try std.fmt.parseFloat(f64, json));
+
+        const debug = try yaml.debugJsonValue(allocator, &.{value});
+        defer allocator.free(debug);
+    }
+}
+
+test "ENG-8168: an infinite or undefined float is written as such" {
+    const allocator = std.testing.allocator;
+    const Case = struct { float: f64, text: []const u8 };
+    for ([_]Case{
+        .{ .float = std.math.inf(f64), .text = ".inf\n" },
+        .{ .float = -std.math.inf(f64), .text = "-.inf\n" },
+        .{ .float = std.math.nan(f64), .text = ".nan\n" },
+    }) |case| {
+        const value = yaml.Value{ .float = case.float };
+        const text = try yaml.dumpAll(allocator, &.{value}, .{ .doc_start = false, .doc_end = false });
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(case.text, text);
+        try std.testing.expectError(error.InvalidFloat, yaml.toJson(allocator, value, .{}));
+        const map = yaml.Value{ .map = @constCast(&[_]@typeInfo(@FieldType(yaml.Value, "map")).pointer.child{.{ .k = value, .v = .null }}) };
+        try std.testing.expectError(error.UnsupportedKey, yaml.toJson(allocator, map, .{}));
+    }
+}
+
+/// A string of up to 12 pieces, chosen to hit the syntax of YAML.
+fn randomString(random: std.Random, buf: *[128]u8) []const u8 {
+    const pieces = [_][]const u8{
+        "a",        "b",        " ",        "  ",        "\n",       "\r",   "\t", "-",  "--",  "---",  "...",  ".",    ":",    ": ",     "#",
+        " #",       "?",        "? ",       "- ",        ",",        "[",    "]",  "{",  "}",   "&",    "*",    "!",    "|",    ">",      "'",
+        "\"",       "\\",       "%",        "@",         "`",        "0",    "1",  "9",  "x",   "o",    "e",    "+",    "_",    "0b",     "0x",
+        "~",        "null",     "yes",      "inf",       "nan",      "true", "=",  "<<", "\\n", "\x00", "\x07", "\x1b", "\x7f", "\u{85}", "\u{a0}",
+        "é",
+        "\u{2028}", "\u{2029}", "\u{feff}", "\u{1f600}", "\u{fffe}",
+    };
+    var len: usize = 0;
+    for (0..random.uintAtMost(usize, 12)) |_| {
+        const piece = pieces[random.uintLessThan(usize, pieces.len)];
+        @memcpy(buf[len..][0..piece.len], piece);
+        len += piece.len;
+    }
+    return buf[0..len];
+}
+
+/// Write `text` as a root node, an item, a key and a value, in every quote and
+/// collection style, and read it back in every schema.
+fn expectStringSurvives(text: []const u8) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("string: {f}\n", .{std.json.fmt(text, .{})});
+    const string = yaml.Value{ .str = text };
+    var items = [_]yaml.Value{ string, string };
+    var pairs = [_]@typeInfo(@FieldType(yaml.Value, "map")).pointer.child{.{ .k = string, .v = string }};
+    var root = [_]yaml.Value{ .{ .seq = &items }, .{ .map = &pairs } };
+    for ([_]yaml.Value{ string, .{ .seq = &root } }) |value| {
+        for (std.enums.values(yaml.QuoteStyle)) |quote_style| {
+            for ([_]yaml.CollectionStyle{ .block, .flow }) |collection_style| {
+                for ([_]bool{ true, false }) |markers| {
+                    const out = try yaml.dumpAll(allocator, &.{value}, .{
+                        .quote_style = quote_style,
+                        .collection_style = collection_style,
+                        .doc_start = markers,
+                        .doc_end = markers,
+                    });
+                    defer allocator.free(out);
+                    errdefer std.debug.print("quote style {s}, {s}\n", .{ @tagName(quote_style), @tagName(collection_style) });
+                    for (all_schemas) |schema| try expectReadsAs(value, out, schema);
+                }
+            }
+        }
+    }
+}
+
+test "ENG-8168: document markers and control characters in strings survive" {
+    for ([_][]const u8{
+        "...",  "... a", "...\ta", "...a", "---", "--- a", "a ... b", "a\n...\nb", "a\nb",     "a\n\nb",    "\n",       "a\n",      " a", "a ",
+        "a\rb", "a\tb",  "\t",     "it's", "'",   "''",    "\x00",    "\x7f",      "\u{feff}", "\u{feff}a", "a\u{85}b", "\u{2028}", "?",  "? a",
+        "=",    "a: b",  "a #b",
+    }) |text| try expectStringSurvives(text);
+}
+
+test "ENG-8168: random strings survive writing and reading" {
+    var prng = std.Random.DefaultPrng.init(8168);
+    var buf: [128]u8 = undefined;
+    for (0..300) |i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try expectStringSurvives(randomString(prng.random(), &buf));
+    }
+}

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const resolver = @import("resolver.zig");
+const float_text = @import("float_text.zig");
 
 pub const Value = resolver.Value;
 
@@ -136,9 +137,9 @@ const JsonWriter = struct {
     }
 
     fn writeFloat(self: *JsonWriter, f: f64) !void {
-        var buf: [32]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return error.OutOfMemory;
-        try self.output.appendSlice(self.allocator, formatted);
+        if (!std.math.isFinite(f)) return error.InvalidFloat;
+        var buf: [float_text.max_len]u8 = undefined;
+        try self.output.appendSlice(self.allocator, float_text.format(&buf, f));
     }
 
     fn writeString(self: *JsonWriter, s: []const u8) !void {
@@ -251,6 +252,7 @@ const JsonWriter = struct {
             .bool => |b| try self.writeString(if (b) "true" else "false"),
             .null => try self.writeString("null"),
             .float => |f| {
+                if (!std.math.isFinite(f)) return error.UnsupportedKey;
                 try self.output.append(self.allocator, '"');
                 try self.writeFloat(f);
                 try self.output.append(self.allocator, '"');
