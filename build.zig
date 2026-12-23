@@ -144,6 +144,18 @@ pub fn build(b: *std.Build) void {
 
     const run_typed_scalar_tests = b.addRunArtifact(typed_scalar_tests);
 
+    // Compile-time parser tests (tests/comptime_test.zig)
+    const comptime_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/comptime_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    comptime_tests.root_module.addImport("yaml", yaml_mod);
+
+    const run_comptime_tests = b.addRunArtifact(comptime_tests);
+
     // Work bound tests (tests/work_bound_test.zig)
     const work_bound_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -167,6 +179,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_work_bound_tests.step);
     test_step.dependOn(&run_block_structure_tests.step);
     test_step.dependOn(&run_typed_scalar_tests.step);
+    test_step.dependOn(&run_comptime_tests.step);
 
     // Separate step for just unit tests
     const unit_test_step = b.step("test-unit", "Run unit tests");
