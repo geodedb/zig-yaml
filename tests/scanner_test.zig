@@ -195,6 +195,10 @@ test "scanner: block mapping" {
     try std.testing.expect(map_start != null);
     try std.testing.expectEqual(TokenType.block_map_start, map_start.?.type);
 
+    const key_ind = try scanner.nextToken();
+    try std.testing.expect(key_ind != null);
+    try std.testing.expectEqual(TokenType.key, key_ind.?.type);
+
     const key = try scanner.nextToken();
     try std.testing.expect(key != null);
     try std.testing.expectEqual(TokenType.scalar, key.?.type);
@@ -401,6 +405,7 @@ test "scanner: tab in indentation error" {
 
     _ = try scanner.nextToken(); // stream_start
     _ = try scanner.nextToken(); // block_map_start
+    _ = try scanner.nextToken(); // key indicator
     _ = try scanner.nextToken(); // key scalar
     _ = try scanner.nextToken(); // value indicator
 

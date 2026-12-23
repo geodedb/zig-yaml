@@ -120,6 +120,18 @@ pub fn build(b: *std.Build) void {
 
     const run_quoted_scalar_tests = b.addRunArtifact(quoted_scalar_tests);
 
+    // Block structure tests (tests/block_structure_test.zig)
+    const block_structure_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/block_structure_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    block_structure_tests.root_module.addImport("yaml", yaml_mod);
+
+    const run_block_structure_tests = b.addRunArtifact(block_structure_tests);
+
     // Work bound tests (tests/work_bound_test.zig)
     const work_bound_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -141,6 +153,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_roundtrip_tests.step);
     test_step.dependOn(&run_quoted_scalar_tests.step);
     test_step.dependOn(&run_work_bound_tests.step);
+    test_step.dependOn(&run_block_structure_tests.step);
 
     // Separate step for just unit tests
     const unit_test_step = b.step("test-unit", "Run unit tests");

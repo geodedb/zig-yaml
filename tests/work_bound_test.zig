@@ -16,8 +16,8 @@ const Stream = struct {
     failed: bool,
     /// Bytes of input consumed when the stream ended or failed.
     consumed: usize,
-    /// Bytes read by look-ahead over the rest of a line.
-    lookahead: usize,
+    /// The most tokens the scanner held back to find out what a node is.
+    held: usize,
 };
 
 /// Drain the event stream. Fails when it does not end within a fixed number of
@@ -32,14 +32,16 @@ fn drain(input: []const u8, opts: yaml.ParseOptions) !Stream {
 
     const max_events = 8 * input.len + 16;
     var events: usize = 0;
+    var held: usize = 0;
     while (events < max_events) : (events += 1) {
         const event = parser.nextEvent() catch {
-            return .{ .events = events, .failed = true, .consumed = parser.inner.scan.pos, .lookahead = parser.inner.scan.lookahead_bytes };
+            return .{ .events = events, .failed = true, .consumed = parser.inner.scan.pos, .held = held };
         };
+        held = @max(held, parser.inner.scan.queue.items.len);
         switch (event) {
             .stream_end => {
                 try testing.expectEqual(@as(usize, 0), open.items.len);
-                return .{ .events = events, .failed = false, .consumed = parser.inner.scan.pos, .lookahead = parser.inner.scan.lookahead_bytes };
+                return .{ .events = events, .failed = false, .consumed = parser.inner.scan.pos, .held = held };
             },
             .doc_start, .seq_start, .map_start => try open.append(testing.allocator, event),
             .doc_end => try testing.expectEqual(.doc_start, open.pop()),
@@ -125,14 +127,17 @@ test "ENG-8167: document end markers do not use the native stack" {
     try testing.expect(result.events <= 2);
 }
 
-test "ENG-8167: anchors and tags read the rest of their line once" {
-    // Each one looks for a `:` up to the end of the line, which made a line full
-    // of them quadratic. `&a ---` reaches this without two tags on one node.
-    for ([_][]const u8{ "!t ", "!!t ", "!<t> ", "&a !t ", " &a ---", " &a x ---" }) |unit| {
-        const input = try repeated("", unit, 32 * 1024);
-        defer testing.allocator.free(input);
-        const result = try drain(input, .{});
-        try testing.expect(result.lookahead <= 2 * input.len);
+test "ENG-8167: the tokens held back for a possible key are bounded" {
+    // The first token of each input may turn out to be a key, and so may many
+    // after it. A key has at most 1024 characters.
+    for ([_][]const u8{ "a,", "\u{e9},", "[],", "{},", "&a b,", "a: b,", "[a]: b,", "[[a]: b]: c," }) |unit| {
+        for ([_][]const u8{ "[", "- [", "{a: [", "? [" }) |prefix| {
+            const input = try repeated(prefix, unit, 32 * 1024);
+            defer testing.allocator.free(input);
+            const result = try drain(input, .{});
+            try testing.expect(result.events > 1000);
+            try testing.expect(result.held <= 1100);
+        }
     }
 }
 
@@ -156,7 +161,7 @@ test "ENG-8167: long lines, keys and scalars are limited and copied a bounded nu
     const line = try repeated("", "a", size + 1);
     defer testing.allocator.free(line);
 
-    for ([_][]const u8{ "{s}", "{s}: b", "'{s}'", "\"{s}\": b", "|\n  {s}", "[{s}]" }) |shape| {
+    for ([_][]const u8{ "{s}", "{{s}: b}", "'{s}'", "{\"{s}\": b}", "|\n  {s}", "[{s}]" }) |shape| {
         for ([_]usize{ size, size + 1 }) |len| {
             const input = try std.mem.replaceOwned(u8, testing.allocator, shape, "{s}", line[0..len]);
             defer testing.allocator.free(input);

@@ -581,3 +581,33 @@ test "ENG-8168: loadAllWithDetails leaks nothing when an allocation fails" {
     }
     try std.testing.expect(fail_index > 0);
 }
+
+test "ENG-8175: collections and long keys are written so that they can be read" {
+    const allocator = std.testing.allocator;
+    const long = "k" ** 1025;
+    for ([_][]const u8{
+        "a: []\nb:\n  c: {}\n  d: 1\n",
+        "- []\n- - {}\n  - 1\n",
+        "[a, b]: 1\nc: {[d]: {e: f}}\n",
+        "? {a: [1, 2]}\n: - b\n  - c\n",
+        "a:\n  b: [1, 2]\n  c: {d: 1}\n",
+        "? " ++ long ++ "\n: 1\nb: {" ++ long ++ ": 2}\n",
+        "a:\n  - b:\n      - [aaaa, bbbb, cccc, dddd, {eeee: ffff, gggg: hhhh}]\n",
+    }) |input| {
+        const docs = try yaml.loadAll(allocator, input, .{});
+        defer {
+            for (docs) |*d| d.deinit();
+            allocator.free(docs);
+        }
+        var value = try yaml.resolveToValue(allocator, &docs[0], .{});
+        defer yaml.freeValue(allocator, &value);
+        for ([_]yaml.CollectionStyle{ .block, .flow_simple, .flow }) |style| {
+            for ([_]u16{ 0, 10 }) |width| {
+                const out = try yaml.dumpAll(allocator, &.{value}, .{ .collection_style = style, .max_line_width = width });
+                defer allocator.free(out);
+                errdefer std.debug.print("written:\n{s}\n", .{out[0..@min(out.len, 200)]});
+                try expectReadsAs(value, out, .core);
+            }
+        }
+    }
+}

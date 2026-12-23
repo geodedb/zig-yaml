@@ -47,6 +47,11 @@ pub const EmitOptions = struct {
     blank_lines_between_keys: bool = false,
 };
 
+/// The longest key that the reader recognises without a `?`.
+const max_implicit_key_len = 1024;
+
+const byte_order_mark = "\xEF\xBB\xBF";
+
 pub const EmitError = error{
     OutOfMemory,
 };
@@ -205,15 +210,12 @@ const Emitter = struct {
             try self.write("- ");
 
             // For nested collections, start on new line
-            switch (item) {
-                .seq, .map => {
-                    try self.write("\n");
-                    try self.emitValue(item, indent + self.opts.indent, false);
-                },
-                else => {
-                    try self.emitValue(item, indent + self.opts.indent, true);
-                    try self.write("\n");
-                },
+            if (self.isInline(item)) {
+                try self.emitValue(item, indent, true);
+                try self.write("\n");
+            } else {
+                try self.write("\n");
+                try self.emitValue(item, indent + self.opts.indent, false);
             }
         }
     }
@@ -270,7 +272,7 @@ const Emitter = struct {
                 try self.write(",");
                 try self.flowSeparatorBreak(cont_indent);
             }
-            try self.emitValue(item, 0, true);
+            try self.emitValue(item, indent, true);
         }
         try self.write("]");
     }
@@ -296,23 +298,45 @@ const Emitter = struct {
                 try self.writeIndent(indent);
             }
 
-            // Emit key
-            try self.emitValue(item.k, indent, true);
+            try self.emitBlockKey(item.k, indent);
             try self.write(":");
 
             // Emit value
-            switch (item.v) {
-                .seq, .map => {
-                    try self.write("\n");
-                    try self.emitValue(item.v, indent + self.opts.indent, false);
-                },
-                else => {
-                    try self.write(" ");
-                    try self.emitValue(item.v, indent + self.opts.indent, true);
-                    try self.write("\n");
-                },
+            if (self.isInline(item.v)) {
+                try self.write(" ");
+                try self.emitValue(item.v, indent, true);
+                try self.write("\n");
+            } else {
+                try self.write("\n");
+                try self.emitValue(item.v, indent + self.opts.indent, false);
             }
         }
+    }
+
+    /// Emit the key of a block mapping on one line. Where the reader cannot
+    /// find the `:` after it by itself, the key needs a `?` in front of it.
+    fn emitBlockKey(self: *Emitter, key: resolver.Value, indent: usize) EmitError!void {
+        const start = self.buffer.items.len;
+        const opts = self.opts;
+        defer self.opts = opts;
+        self.opts.collection_style = .flow;
+        self.opts.max_line_width = 0;
+        try self.emitValue(key, indent, true);
+
+        // Counts bytes, of which there are at least as many as characters.
+        if (self.buffer.items.len - start <= max_implicit_key_len) return;
+        self.buffer.insertSlice(self.allocator, start, "? ") catch return error.OutOfMemory;
+        try self.write("\n");
+        try self.writeIndent(indent);
+    }
+
+    /// Whether `value` is written on the line where it starts.
+    fn isInline(self: *Emitter, value: resolver.Value) bool {
+        return switch (value) {
+            .seq => |items| items.len == 0 or self.shouldUseFlowStyle(items),
+            .map => |items| items.len == 0 or self.shouldUseFlowStyleMap(items),
+            else => true,
+        };
     }
 
     fn shouldUseFlowStyleMap(self: *Emitter, items: []const resolver.ValueKVPair) bool {
@@ -340,9 +364,9 @@ const Emitter = struct {
                 try self.write(",");
                 try self.flowSeparatorBreak(cont_indent);
             }
-            try self.emitValue(item.k, 0, true);
+            try self.emitValue(item.k, indent, true);
             try self.write(": ");
-            try self.emitValue(item.v, 0, true);
+            try self.emitValue(item.v, indent, true);
         }
         try self.write("}");
     }
@@ -398,6 +422,9 @@ fn needsQuoting(s: []const u8) bool {
 
     // `...` ends the document
     if (std.mem.startsWith(u8, s, "...")) return true;
+
+    // At the start of a document it would not be part of the string
+    if (std.mem.startsWith(u8, s, byte_order_mark)) return true;
 
     // Check if it looks like a number
     if (looksLikeNumber(s)) return true;
