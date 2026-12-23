@@ -62,6 +62,8 @@ pub const ScanError = error{
     OutOfMemory,
 } || limits.LimitError;
 
+const core_tag_prefix = "tag:yaml.org,2002:";
+
 pub const Scanner = struct {
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -93,6 +95,8 @@ pub const Scanner = struct {
     map_value_line: ?u32, // Track line where last map value (:) was emitted (to reject nested implicit keys)
     block_entry_line: ?u32, // Track line where last block entry (-) was emitted
     has_root_value: bool, // Track if document already has a root value (for rejecting multiple roots)
+    line_lookahead: LineLookahead = .{}, // Last search for a value indicator, reused on the same line
+    lookahead_bytes: usize = 0, // Bytes read by such searches, so that tests can bound the work
 
     // Error recovery: track where errors occur for better diagnostics
     error_line: u32 = 1,
@@ -101,6 +105,10 @@ pub const Scanner = struct {
     error_context: []const u8 = "",
 
     const FlowContext = enum { sequence, mapping };
+
+    /// Result of a search for a value indicator that started at `from` and
+    /// stopped at `end`. It holds for every start between the two.
+    const LineLookahead = struct { from: usize = 1, end: usize = 0, found: bool = false };
 
     const Self = @This();
 
@@ -111,7 +119,7 @@ pub const Scanner = struct {
 
         var tag_dirs = std.StringHashMap([]const u8).init(allocator);
         try tag_dirs.put("!", "!");
-        try tag_dirs.put("!!", "tag:yaml.org,2002:");
+        try tag_dirs.put("!!", core_tag_prefix);
 
         return Self{
             .allocator = allocator,
@@ -325,7 +333,7 @@ pub const Scanner = struct {
                 if (self.seen_content) {
                     self.tag_directives.clearRetainingCapacity();
                     try self.tag_directives.put("!", "!");
-                    try self.tag_directives.put("!!", "tag:yaml.org,2002:");
+                    try self.tag_directives.put("!!", core_tag_prefix);
                 }
                 self.doc_started = true;
                 self.pending_directive = false;
@@ -843,16 +851,8 @@ pub const Scanner = struct {
                 } else if (next_char == '&') {
                     // Next is another anchor - don't skip it
                 } else {
-                    // Skip potential plain scalar content (until we hit ws, newline, or :)
-                    while (look_pos < self.input.len) {
-                        const c = self.input[look_pos];
-                        if (c == '\n' or c == '\r') break;
-                        if (c == ':' and (look_pos + 1 >= self.input.len or isWsNl(self.input[look_pos + 1]))) {
-                            found_colon = true;
-                            break;
-                        }
-                        look_pos += 1;
-                    }
+                    // Skip potential plain scalar content (until we hit newline, or :)
+                    found_colon = self.lineHasValueIndicator(look_pos);
                 }
             }
             if (found_colon) {
@@ -977,16 +977,8 @@ pub const Scanner = struct {
                     found_colon = true;
                 }
             } else if (look_pos < self.input.len and !isWsNl(self.input[look_pos]) and self.input[look_pos] != ':') {
-                // Skip potential content (until we hit ws, newline, or :)
-                while (look_pos < self.input.len) {
-                    const c = self.input[look_pos];
-                    if (c == '\n' or c == '\r') break;
-                    if (c == ':' and (look_pos + 1 >= self.input.len or isWsNl(self.input[look_pos + 1]))) {
-                        found_colon = true;
-                        break;
-                    }
-                    look_pos += 1;
-                }
+                // Skip potential content (until we hit newline, or :)
+                found_colon = self.lineHasValueIndicator(look_pos);
             }
             if (found_colon) {
                 try self.unwindIndent(key_indent);
@@ -1952,6 +1944,26 @@ pub const Scanner = struct {
         }
     }
 
+    /// Whether a value indicator (`:` before whitespace or the end) follows on
+    /// the line of `pos`. Every anchor and tag asks this; the last answer is
+    /// kept, so that a line full of them is read once and not once for each.
+    fn lineHasValueIndicator(self: *Self, pos: usize) bool {
+        const last = self.line_lookahead;
+        if (pos >= last.from and pos <= last.end) return last.found;
+
+        var end = pos;
+        var found = false;
+        while (end < self.input.len and self.input[end] != '\n' and self.input[end] != '\r') : (end += 1) {
+            if (isValueIndicatorAt(self.input, end).found) {
+                found = true;
+                break;
+            }
+        }
+        self.lookahead_bytes += end - pos;
+        self.line_lookahead = .{ .from = pos, .end = end, .found = found };
+        return found;
+    }
+
     fn checkDocStart(self: *Self) bool {
         if (self.pos + 3 > self.input.len) return false;
         if (!std.mem.eql(u8, self.input[self.pos .. self.pos + 3], "---")) return false;
@@ -1988,6 +2000,14 @@ pub const Scanner = struct {
     pub fn resolveTag(self: *Self, handle: []const u8, suffix: []const u8) ![]const u8 {
         if (handle.len == 0) return suffix;
         if (self.tag_directives.get(handle)) |prefix| {
+            // Short prefixes, among them the predefined ones, add only a small
+            // multiple of the input.
+            if (prefix.len > core_tag_prefix.len) {
+                self.limit_checker.addExpansion(prefix.len) catch |err| {
+                    self.recordError("expanding %TAG prefixes");
+                    return err;
+                };
+            }
             const full = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, suffix });
             try self.allocated_strings.append(self.allocator, full);
             return full;

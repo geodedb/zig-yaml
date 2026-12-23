@@ -219,6 +219,11 @@ Enforced limits:
 | `max_nodes` | 1M | Node count |
 | `max_aliases` | 5000 | Alias count |
 | `max_scalar_bytes` | 1 MB | Scalar size |
+| `hard_max_depth` | 1024 | Nesting depth, whatever `max_depth` says (native stack) |
+| `maxExpansionBytes()` | 8 MB | Bytes added by aliases and by `%TAG` prefixes: the larger of `max_bytes` and `max_scalar_bytes` |
+
+The number of events is bounded by the input size: every document but the first
+starts with a marker, and a token that no node consumes is an error.
 
 ## Memory Management
 

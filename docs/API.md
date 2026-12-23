@@ -331,6 +331,15 @@ try yaml.writeError(stderr, err);
 | `max_aliases` | u32 | 5,000 | Maximum alias count |
 | `max_scalar_bytes` | usize | 1 MB | Maximum scalar size |
 
+Two limits follow from these options:
+
+- Nesting never exceeds 1024 levels (`yaml.limits.hard_max_depth`), also with a
+  larger `max_depth`, because composing and resolving use the native stack.
+- Expansion adds at most `max(max_bytes, max_scalar_bytes)` bytes. This applies
+  to the scalar text that `resolveToValue` copies for the aliases of a document
+  (`error.MaxExpansionExceeded`), and to the `%TAG` prefixes longer than 18 bytes
+  added to the tags of a stream (`input_too_large`).
+
 ## Generating Full Documentation
 
 ```bash

@@ -559,8 +559,10 @@ pub const Value = union(enum) {
 /// the returned Value is a true tree that `freeValue` owns and releases exactly
 /// once (no shared pointers). Because expansion re-materializes the target, an
 /// anchor referenced N times costs N copies; total expansion is bounded by
-/// `o.max_nodes` (returns error.MaxNodesExceeded) and nesting by `o.max_depth`
-/// (returns error.MaxDepthExceeded), which together defeat alias-amplification
+/// `o.max_nodes` (returns error.MaxNodesExceeded), nesting by `o.max_depth`
+/// (returns error.MaxDepthExceeded) and the scalar text copied for aliases by
+/// the larger of `o.max_bytes` and `o.max_scalar_bytes` (returns
+/// error.MaxExpansionExceeded), which together defeat alias-amplification
 /// (billion-laughs) attacks.
 pub fn resolveToValue(a: std.mem.Allocator, doc: *const Document, o: ParseOptions) !Value {
     const inner_opts = parser_mod.ParseOptions{

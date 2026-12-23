@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behavior change:** `toJson` and `toJsonArray` return `error.DuplicateKey`
   when two keys of a mapping have the same text in JSON, such as `1` and `"1"`,
   or `0x1` and `1`. Before, they wrote the key twice (ENG-8166).
+- **Behavior change:** content that no node consumes after a document, such as a
+  stray `]`, `}` or `,`, is an `unexpected_token` error (ENG-8167). This includes
+  a flow collection as an implicit key of a block mapping (`[a]: b`), which is
+  valid YAML but not supported: it was read as several wrong documents.
+- **Behavior change:** aliases and `%TAG` prefixes may add at most
+  `max(max_bytes, max_scalar_bytes)` bytes. `resolveToValue` can return the new
+  `error.MaxExpansionExceeded` (ENG-8167).
 
 ### Fixed
 
@@ -28,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them were read as numbers in YAML 1.1 and for `!!int`, and texts such as
   `--9223372036854775808` crashed `loadAll`, `resolveToValue` and `dumpAll` with
   an integer overflow (ENG-8166).
+- The parser gave empty documents without end for inputs such as `]`
+  (ENG-8167).
+- Many `...` lines overflowed the native stack and crashed (ENG-8167).
+- A line with many anchors or tags took quadratic time (ENG-8167).
+- A single-pair mapping in a flow sequence ended before its value when that was a
+  collection (`[a: [1, 2]]`), and did not end when it was empty (`[a: ]`)
+  (ENG-8167).
 - `debugJsonGraph` and `debug_json.getResolvedTag` report `!!str` for non-plain
   scalars and scalars tagged `!` (ENG-8166).
 - The emitter quotes strings that YAML 1.1 reads as another type, such as `yes`,

@@ -30,6 +30,14 @@ pub fn effectiveMaxDepth(configured: u16) u16 {
     return @min(configured, hard_max_depth);
 }
 
+/// Upper bound on the bytes that expansion may add to a document: the text
+/// copied for aliases while resolving, and the `%TAG` prefixes added to tags.
+/// Counting nodes and aliases does not bound these, because one node can hold
+/// `max_scalar_bytes` and a prefix can be as long as the input.
+pub fn maxExpansionBytes(max_bytes: usize, max_scalar_bytes: usize) usize {
+    return @max(max_bytes, max_scalar_bytes);
+}
+
 /// Limit checker for tracking resource usage during parsing
 pub const LimitChecker = struct {
     max_bytes: usize,
@@ -41,6 +49,7 @@ pub const LimitChecker = struct {
     current_depth: u16 = 0,
     node_count: u32 = 0,
     alias_count: u32 = 0,
+    expanded_bytes: usize = 0,
 
     pub fn init(opts: anytype) LimitChecker {
         const T = @TypeOf(opts);
@@ -105,6 +114,13 @@ pub const LimitChecker = struct {
         if (self.alias_count >= self.max_aliases) return error.MaxAliasesExceeded;
         self.alias_count += 1;
     }
+
+    /// Account for `size` bytes that do not come from the input itself.
+    pub fn addExpansion(self: *LimitChecker, size: usize) error{MaxExpansionExceeded}!void {
+        const limit = maxExpansionBytes(self.max_bytes, self.max_scalar_bytes);
+        if (size > limit -| self.expanded_bytes) return error.MaxExpansionExceeded;
+        self.expanded_bytes += size;
+    }
 };
 
 pub const LimitError = error{
@@ -113,6 +129,7 @@ pub const LimitError = error{
     MaxDepthExceeded,
     MaxNodesExceeded,
     MaxAliasesExceeded,
+    MaxExpansionExceeded,
 };
 
 /// Validate UTF-8 encoding of input

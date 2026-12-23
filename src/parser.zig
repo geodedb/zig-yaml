@@ -131,7 +131,6 @@ pub const Parser = struct {
 
     // State
     current_token: ?scanner.Token,
-    event_queue: std.ArrayList(Event),
 
     // Error info
     last_error: ?ParseError,
@@ -201,6 +200,8 @@ pub const Parser = struct {
         flow_seq_entry_map_key,
         /// Value of an implicit mapping inside a flow sequence
         flow_seq_entry_map_value,
+        /// End of an implicit mapping inside a flow sequence
+        flow_seq_entry_map_end,
         /// First key in a flow mapping {
         flow_map_first_key,
         /// Subsequent keys in a flow mapping
@@ -227,7 +228,6 @@ pub const Parser = struct {
             .options = opts,
             .limit_checker = limits.LimitChecker.initFromParseOptions(opts),
             .current_token = null,
-            .event_queue = .empty,
             .last_error = null,
             .state_stack = .empty,
             .implicit_doc = false,
@@ -240,16 +240,11 @@ pub const Parser = struct {
 
     pub fn deinit(self: *Self) void {
         self.scan.deinit();
-        self.event_queue.deinit(self.allocator);
         self.state_stack.deinit(self.allocator);
     }
 
     pub fn nextEvent(self: *Self) ParserError!Event {
-        // Return queued events first
-        const event = if (self.event_queue.items.len > 0)
-            self.event_queue.orderedRemove(0)
-        else
-            try self.parseNextEvent();
+        const event = try self.parseNextEvent();
 
         // Enforce nesting depth on the streaming path so direct consumers (not
         // just the composer) are protected against deeply nested input driving
@@ -313,6 +308,7 @@ pub const Parser = struct {
             .flow_seq_entry => try self.parseFlowSeqEntry(),
             .flow_seq_entry_map_key => try self.parseFlowSeqEntryMapKey(),
             .flow_seq_entry_map_value => try self.parseFlowSeqEntryMapValue(),
+            .flow_seq_entry_map_end => try self.parseFlowSeqEntryMapEnd(),
             .flow_map_first_key => try self.parseFlowMapFirstKey(),
             .flow_map_key => try self.parseFlowMapKey(),
             .flow_map_value => try self.parseFlowMapValue(),
@@ -351,8 +347,10 @@ pub const Parser = struct {
     }
 
     fn parseDocStart(self: *Self) ParserError!Event {
-        // Skip directives
-        while (self.current_token != null and self.current_token.?.type == .directive) {
+        // Skip directives and markers of documents that are not there (`...`).
+        // A loop, not recursion: their number is limited only by the input size.
+        while (self.current_token) |token| {
+            if (token.type != .directive and token.type != .doc_end) break;
             self.current_token = null;
             self.current_token = self.getNextToken() catch |err| {
                 return self.setScanError(err);
@@ -372,12 +370,6 @@ pub const Parser = struct {
             try self.pushState(.doc_end);
             try self.pushState(.doc_content);
             return Event.doc_start;
-        }
-
-        if (tok.type == .doc_end) {
-            self.current_token = null;
-            // Stay in doc_start state for next doc
-            return try self.parseNextEvent();
         }
 
         // Implicit document
@@ -425,6 +417,13 @@ pub const Parser = struct {
             self.current_token = null;
             try self.pushState(.doc_start);
             return Event.doc_end;
+        }
+
+        // Only a marker or a directive can follow a document. Any other token
+        // was not consumed by the node before it (a stray `]`, `}` or `,`) and
+        // would start empty documents without end.
+        if (token.type != .doc_start and token.type != .directive) {
+            return self.setError(.unexpected_token, token);
         }
 
         try self.pushState(.doc_start);
@@ -1004,6 +1003,10 @@ pub const Parser = struct {
             return Event.map_end;
         };
 
+        // The mapping ends after its value, also when that is a collection.
+        self.popState();
+        try self.pushState(.flow_seq_entry_map_end);
+
         if (token.type == .value) {
             self.current_token = null;
             self.current_token = self.getNextToken() catch |err| {
@@ -1013,7 +1016,6 @@ pub const Parser = struct {
             const next = self.current_token;
             if (next == null or next.?.type == .flow_entry or next.?.type == .flow_seq_end) {
                 // Empty value
-                self.popState();
                 return Event{ .scalar = .{
                     .meta = .{ .tag = "?", .anchor = null },
                     .style = .plain,
@@ -1021,16 +1023,19 @@ pub const Parser = struct {
                 } };
             }
 
-            // Parse the value as a flow node
-            // After flow_node returns, we'll come back here... no wait, we popped!
-            // So we need to queue the map_end for after the value
-            self.popState();
             try self.pushState(.flow_node);
-            try self.event_queue.append(self.allocator, Event.map_end);
             return try self.parseNextEvent();
         }
 
-        // No value token - missing value, emit map_end
+        // Missing value - implicit null
+        return Event{ .scalar = .{
+            .meta = .{ .tag = "?", .anchor = null },
+            .style = .plain,
+            .value = "",
+        } };
+    }
+
+    fn parseFlowSeqEntryMapEnd(self: *Self) ParserError!Event {
         self.popState();
         return Event.map_end;
     }
@@ -1225,7 +1230,7 @@ pub const Parser = struct {
             error.TabInIndentation => .tab_in_indentation,
             error.InvalidBlockScalarHeader => .invalid_block_scalar,
             error.InvalidUtf8 => .invalid_utf8,
-            error.InputTooLarge => .input_too_large,
+            error.InputTooLarge, error.MaxExpansionExceeded => .input_too_large,
             error.ScalarTooLarge => .scalar_too_large,
             error.MaxDepthExceeded => .max_depth_exceeded,
             error.MaxNodesExceeded => .max_nodes_exceeded,

@@ -294,14 +294,9 @@ pub const Composer = struct {
                 }
                 return node_id;
             },
-            else => {
-                // Empty scalar fallback
-                return try doc.addNode(.{ .s = .{
-                    .meta = .{ .tag = "?", .anchor = null },
-                    .style = .plain,
-                    .v = "",
-                } });
-            },
+            // Not a node: the events are not nested properly. Taking it for an
+            // empty scalar would never end after `.stream_end`.
+            else => return error.ParseFailed,
         }
     }
 

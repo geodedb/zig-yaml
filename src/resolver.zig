@@ -32,6 +32,7 @@ pub const ResolveError = error{
     AliasCycle,
     MaxDepthExceeded,
     MaxNodesExceeded,
+    MaxExpansionExceeded,
     OutOfMemory,
 };
 
@@ -76,6 +77,9 @@ const Resolver = struct {
     nodes_produced: u32,
     max_depth: u16,
     depth: u16,
+    limit_checker: limits.LimitChecker,
+    /// Number of aliases being expanded around the current node.
+    alias_depth: u32,
 
     fn init(allocator: std.mem.Allocator, doc: *const composer.Document, opts: parser.ParseOptions) Resolver {
         return .{
@@ -87,6 +91,8 @@ const Resolver = struct {
             .nodes_produced = 0,
             .max_depth = limits.effectiveMaxDepth(opts.max_depth),
             .depth = 0,
+            .limit_checker = limits.LimitChecker.initFromParseOptions(opts),
+            .alias_depth = 0,
         };
     }
 
@@ -124,6 +130,8 @@ const Resolver = struct {
         switch (n.*) {
             .s => |s| {
                 try self.countNode();
+                // Text outside of aliases is bounded by the input already.
+                if (self.alias_depth > 0) try self.limit_checker.addExpansion(s.v.len);
                 return try self.resolveScalar(s.meta.tag, s.style, s.v);
             },
             .q => |q| return try self.resolveSeq(q),
@@ -133,6 +141,8 @@ const Resolver = struct {
                 // (no shared pointers), so the resulting Value tree is a true
                 // tree that freeValue can own and release exactly once.
                 const target_id = self.doc.resolveAnchor(alias_name) orelse return error.UndefinedAnchor;
+                self.alias_depth += 1;
+                defer self.alias_depth -= 1;
                 return try self.resolve(target_id);
             },
         }

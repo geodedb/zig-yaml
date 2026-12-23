@@ -143,6 +143,7 @@ pub const ResolveError = error{
     AliasCycle,
     MaxDepthExceeded,
     MaxNodesExceeded,
+    MaxExpansionExceeded,
     OutOfMemory,
 };
 
@@ -153,6 +154,7 @@ pub const LimitError = error{
     MaxDepthExceeded,
     MaxNodesExceeded,
     MaxAliasesExceeded,
+    MaxExpansionExceeded,
 };
 
 /// Convert a ScanError to an ErrorCode
@@ -188,7 +190,7 @@ pub fn composerErrorToCode(err: ComposerError) ErrorCode {
 /// Convert a LimitError to an ErrorCode
 pub fn limitErrorToCode(err: LimitError) ErrorCode {
     return switch (err) {
-        error.InputTooLarge => .input_too_large,
+        error.InputTooLarge, error.MaxExpansionExceeded => .input_too_large,
         error.ScalarTooLarge => .scalar_too_large,
         error.MaxDepthExceeded => .max_depth_exceeded,
         error.MaxNodesExceeded => .max_nodes_exceeded,

@@ -120,6 +120,18 @@ pub fn build(b: *std.Build) void {
 
     const run_quoted_scalar_tests = b.addRunArtifact(quoted_scalar_tests);
 
+    // Work bound tests (tests/work_bound_test.zig)
+    const work_bound_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/work_bound_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    work_bound_tests.root_module.addImport("yaml", yaml_mod);
+
+    const run_work_bound_tests = b.addRunArtifact(work_bound_tests);
+
     // Test step runs all tests
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -128,6 +140,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_emitter_tests.step);
     test_step.dependOn(&run_roundtrip_tests.step);
     test_step.dependOn(&run_quoted_scalar_tests.step);
+    test_step.dependOn(&run_work_bound_tests.step);
 
     // Separate step for just unit tests
     const unit_test_step = b.step("test-unit", "Run unit tests");
@@ -152,6 +165,10 @@ pub fn build(b: *std.Build) void {
     // Separate step for quoted scalar tests
     const quoted_scalar_test_step = b.step("test-quoted-scalar", "Run quoted scalar resolution tests");
     quoted_scalar_test_step.dependOn(&run_quoted_scalar_tests.step);
+
+    // Separate step for work bound tests
+    const work_bound_test_step = b.step("test-work-bound", "Run bounded-work tests");
+    work_bound_test_step.dependOn(&run_work_bound_tests.step);
 
     // YAML Test Suite runner executable
     const suite_runner = b.addExecutable(.{
