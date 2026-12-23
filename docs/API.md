@@ -183,6 +183,11 @@ defer allocator.free(output);
 | `.core` | Full YAML 1.2.2 core schema (default) |
 | `.yaml11` | YAML 1.1 compatibility mode |
 
+The schema applies to plain scalars only. Quoted (`'...'`, `"..."`), literal
+(`|`) and folded (`>`) scalars, and scalars tagged `!`, are strings in every
+schema: `port: "8080"` is the string `8080`, which `yaml.schema.int` rejects. A
+specific tag still applies: `!!int "8080"` is an integer.
+
 ### Schema Differences
 
 | Value | Core | YAML 1.1 |

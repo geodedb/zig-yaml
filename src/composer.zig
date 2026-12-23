@@ -7,6 +7,7 @@
 const std = @import("std");
 const parser = @import("parser.zig");
 const limits = @import("limits.zig");
+const resolver = @import("resolver.zig");
 
 pub const NodeId = u32;
 
@@ -18,6 +19,10 @@ pub const NodeMeta = struct {
 pub const ScalarStyle = parser.ScalarStyle;
 
 pub const KVPair = struct { k: NodeId, v: NodeId };
+
+/// Keys already seen in a mapping: their text, and whether that text occurred
+/// as a string, as another type, or both (`"1"` and `1` are different keys).
+const SeenKeys = std.StringHashMap(struct { string: bool = false, typed: bool = false });
 
 pub const Node = union(enum) {
     s: struct {
@@ -104,7 +109,7 @@ pub const Composer = struct {
     // clear) a set while a nested mapping uses its own — avoiding one heap
     // allocation per mapping. Sets are heap-boxed so the pointer handed to a
     // mapping stays valid while deeper mappings grow this pool.
-    key_set_pool: std.ArrayList(*std.StringHashMap(void)),
+    key_set_pool: std.ArrayList(*SeenKeys),
 
     // Error tracking
     last_error_line: u32,
@@ -248,7 +253,7 @@ pub const Composer = struct {
                 // ParseOptions.unique_keys. The set is drawn from a per-depth
                 // pool (cleared, not reallocated, between sibling mappings) so a
                 // nested mapping gets its own set while this one stays valid.
-                const seen_keys: ?*std.StringHashMap(void) = if (self.options.unique_keys)
+                const seen_keys: ?*SeenKeys = if (self.options.unique_keys)
                     try self.keySetForDepth(self.limit_checker.current_depth)
                 else
                     null;
@@ -310,10 +315,10 @@ pub const Composer = struct {
     /// returned pointer stays valid even when a deeper mapping grows the pool.
     /// Reusing one set per depth turns "one allocation per mapping" into "one
     /// allocation per distinct nesting depth" (bounded by max_depth).
-    fn keySetForDepth(self: *Self, depth: u16) ComposerError!*std.StringHashMap(void) {
+    fn keySetForDepth(self: *Self, depth: u16) ComposerError!*SeenKeys {
         while (self.key_set_pool.items.len <= depth) {
-            const set = try self.allocator.create(std.StringHashMap(void));
-            set.* = std.StringHashMap(void).init(self.allocator);
+            const set = try self.allocator.create(SeenKeys);
+            set.* = SeenKeys.init(self.allocator);
             try self.key_set_pool.append(self.allocator, set);
         }
         const set = self.key_set_pool.items[depth];
@@ -321,21 +326,26 @@ pub const Composer = struct {
         return set;
     }
 
-    /// Enforce ParseOptions.unique_keys for scalar mapping keys. Duplicate
-    /// detection compares scalar key *content* (covering plain vs quoted forms
-    /// of the same key, e.g. `a` and "a"). Non-scalar (collection/alias) keys
-    /// are not deduplicated. Returns error.DuplicateKey on a repeated key.
-    fn checkDuplicateKey(self: *Self, doc: *Document, key_id: NodeId, seen: *std.StringHashMap(void)) ComposerError!void {
-        const key_node = doc.node(key_id);
-        const key_str = switch (key_node.*) {
-            .s => |s| s.v,
+    /// Enforce ParseOptions.unique_keys for scalar mapping keys. Two keys are
+    /// duplicates when they have the same *content* and are both strings or
+    /// both not strings: `a` and "a" are the same key, but `1` (an integer) and
+    /// "1" (a string) are not. Non-scalar (collection/alias) keys are not
+    /// deduplicated. Returns error.DuplicateKey on a repeated key.
+    fn checkDuplicateKey(self: *Self, doc: *Document, key_id: NodeId, seen: *SeenKeys) ComposerError!void {
+        const key = switch (doc.node(key_id).*) {
+            .s => |s| s,
             else => return, // only scalar keys are deduplicated
         };
-        const gop = try seen.getOrPut(key_str);
-        if (gop.found_existing) {
+        const gop = try seen.getOrPut(key.v);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+
+        const is_string = resolver.resolvesToString(self.options.schema, key.meta.tag, key.style, key.v);
+        const already_seen = if (is_string) &gop.value_ptr.string else &gop.value_ptr.typed;
+        if (already_seen.*) {
             self.last_error_name = "duplicate key";
             return error.DuplicateKey;
         }
+        already_seen.* = true;
     }
 
     pub fn getErrorLine(self: *const Self) u32 {

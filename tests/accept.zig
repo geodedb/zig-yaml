@@ -103,7 +103,8 @@ test "T4: canonical emitter output" {
 
     // Parse T1 input
     const input = "---\na: 1\nb: true\nc: null\nd: [x, y]\n";
-    const expected = "---\na: 1\nb: true\nc: null\nd:\n  - x\n  - y\n...\n";
+    // "y" is quoted: a YAML 1.1 reader takes a plain `y` for a boolean (ENG-8166).
+    const expected = "---\na: 1\nb: true\nc: null\nd:\n  - x\n  - \"y\"\n...\n";
 
     const docs = try yaml.loadAll(allocator, input, .{});
     defer {

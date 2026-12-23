@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Behavior change:** quoted (`'...'`, `"..."`), literal (`|`) and folded (`>`)
+  scalars and scalars tagged `!` now always resolve to strings, for keys and
+  values, in every schema (ENG-8166). Before, `"8080"`, `"true"`, `"null"`,
+  `"1.10"` and `""` became an integer, a boolean, null, a float and null.
+  Callers that read a quoted number or boolean as `.int`, `.float` or `.bool`,
+  or validate it with `yaml.schema.int`, must remove the quotes in the document,
+  tag the value (`!!int "8080"`), or convert the string themselves.
+- `unique_keys` no longer reports `1` and `"1"` in one mapping as duplicates:
+  the first is an integer, the second a string (ENG-8166).
+
+### Fixed
+
+- `debugJsonGraph` and `debug_json.getResolvedTag` report `!!str` for non-plain
+  scalars and scalars tagged `!` (ENG-8166).
+- The emitter quotes strings that YAML 1.1 reads as another type, such as `yes`,
+  `off`, `y`, `0b101` and `1_000`, so that they are read back as strings
+  (ENG-8166).
+
 ## [0.1.12] - 2026-12-21
 
 ### Changed

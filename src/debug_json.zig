@@ -101,7 +101,7 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
             try buffer.appendSlice(allocator, "{\"k\":\"s\",\"t\":\"");
             // For non-specific tags, infer the canonical tag from the value
             const tag = if (isNonSpecificTag(s.meta.tag))
-                inferScalarTag(s.v, .core)
+                inferScalarTag(s.meta.tag, s.style, s.v, .core)
             else
                 compressTag(s.meta.tag);
             try buffer.appendSlice(allocator, tag);
@@ -201,7 +201,7 @@ pub fn getResolvedTag(doc: *const composer.Document, node_id: composer.NodeId, s
                 return compressTag(s.meta.tag);
             }
             // Infer tag from value based on schema
-            return inferScalarTag(s.v, schema);
+            return inferScalarTag(s.meta.tag, s.style, s.v, schema);
         },
         .q => return "!!seq",
         .m => return "!!map",
@@ -213,7 +213,8 @@ fn isNonSpecificTag(tag: []const u8) bool {
     return std.mem.eql(u8, tag, "!") or std.mem.eql(u8, tag, "?") or tag.len == 0;
 }
 
-fn inferScalarTag(value: []const u8, schema: resolver.Schema) []const u8 {
+fn inferScalarTag(tag: []const u8, style: composer.ScalarStyle, value: []const u8, schema: resolver.Schema) []const u8 {
+    if (resolver.isStringByStyle(tag, style)) return "!!str";
     switch (schema) {
         .failsafe => return "!!str",
         .json, .core => {

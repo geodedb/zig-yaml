@@ -379,6 +379,12 @@ fn needsQuoting(s: []const u8) bool {
     // Check if it looks like a number
     if (looksLikeNumber(s)) return true;
 
+    // The reader's schema is unknown here, so quote whatever any schema would
+    // read as something other than a string (e.g. YAML 1.1 `yes` or `0b1`).
+    for (std.enums.values(resolver.Schema)) |schema| {
+        if (resolver.resolvePlain(schema, s) != null) return true;
+    }
+
     // Special characters that need quoting
     for (s) |c| {
         switch (c) {

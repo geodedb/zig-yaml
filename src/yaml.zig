@@ -76,7 +76,9 @@ pub const parallel = @import("parallel.zig");
 
 /// YAML schema for value resolution.
 ///
-/// The schema determines how plain scalars are interpreted:
+/// The schema determines how plain scalars are interpreted. Quoted, literal and
+/// folded scalars and scalars tagged `!` are strings in every schema, unless
+/// they have a specific tag such as `!!int`:
 /// - `failsafe`: All scalars are strings (no type inference)
 /// - `json`: JSON-compatible types (null, bool, int, float, string)
 /// - `core`: Full YAML 1.2.2 core schema (default, includes octal/hex/inf/nan)
@@ -103,7 +105,8 @@ pub const ParseOptions = struct {
     /// Whether to reject duplicate keys in mappings (default: true).
     ///
     /// Duplicate detection compares scalar key *content*, so plain and quoted
-    /// spellings of the same key (`a` and "a") are caught. Two limitations:
+    /// spellings of the same string (`a` and "a") are caught, while `1` (an
+    /// integer) and "1" (a string) are different keys. Two limitations:
     /// non-scalar keys (e.g. `[a]` used as a complex key) are not deduplicated,
     /// and scalars that are textually different but resolve to the same value
     /// under the active schema (e.g. `0x1` and `1`, or yaml11 `yes` and `true`)
