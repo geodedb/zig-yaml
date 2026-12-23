@@ -364,3 +364,32 @@ test "ENG-8168: a clipped block scalar keeps its last line break" {
         .{ .input = "|+\n  a\n\n", .expected = "{\"d\":[\"a\\n\\n\"]}" },
     });
 }
+
+test "ENG-8168: comptime parser reads quoted scalars with syntax in them" {
+    @setEvalBranchQuota(10_000);
+    const scalar = comptime yaml.comptimeParse("\"a: 1\"\n");
+    try testing.expectEqualStrings("a: 1", scalar.asString().?);
+
+    const items = comptime yaml.comptimeParse("- 'http://x'\n- \"b: 2\"\n").asSeq().?;
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings("http://x", items[0].asString().?);
+    try testing.expectEqualStrings("b: 2", items[1].asString().?);
+
+    const quoted_keys = comptime yaml.comptimeParse("\"c\": 3\n'd: e' : f\n");
+    try testing.expectEqual(3, quoted_keys.get("c").?.asInt().?);
+    try testing.expectEqualStrings("f", quoted_keys.get("d: e").?.asString().?);
+
+    const flow = comptime yaml.comptimeParse("a: [\"8080\", 'x, y', \"]\", 8080, '']\nb: {\"k: 1\": 'v}', 'n' : \"null\", m: 1}\n");
+    const seq = flow.get("a").?.asSeq().?;
+    try testing.expectEqual(5, seq.len);
+    for ([_][]const u8{ "8080", "x, y", "]" }, seq[0..3]) |expected, actual| {
+        try testing.expectEqualStrings(expected, actual.asString().?);
+    }
+    try testing.expectEqual(8080, seq[3].asInt().?);
+    try testing.expectEqualStrings("", seq[4].asString().?);
+    const map = flow.get("b").?;
+    try testing.expectEqual(3, map.asMap().?.len);
+    try testing.expectEqualStrings("v}", map.get("k: 1").?.asString().?);
+    try testing.expectEqualStrings("null", map.get("n").?.asString().?);
+    try testing.expectEqual(1, map.get("m").?.asInt().?);
+}

@@ -146,18 +146,33 @@ const Parser = struct {
 
         // Check for mapping key
         if (self.isAlphanumeric(self.peek()) or self.peek() == '"' or self.peek() == '\'') {
-            // Look ahead for colon
-            var look = self.pos;
-            while (look < self.input.len and self.input[look] != ':' and self.input[look] != '\n') {
-                look += 1;
-            }
-            if (look < self.input.len and self.input[look] == ':') {
+            if (self.isMappingKey()) {
                 return self.parseMapping(indent);
             }
         }
 
         // Parse as scalar
         return self.parseScalar();
+    }
+
+    /// Whether a colon follows the scalar at the current position. A colon
+    /// inside of quotes is part of the scalar.
+    fn isMappingKey(self: *Parser) bool {
+        // By index and not with a copied parser: each step counts towards the
+        // branch quota of the caller.
+        var look = self.pos;
+        const quote = self.peek();
+        if (quote == '"' or quote == '\'') {
+            look += 1;
+            while (look < self.input.len and self.input[look] != quote) {
+                look += if (self.input[look] == '\\') 2 else 1;
+            }
+            look += 1;
+            while (look < self.input.len and (self.input[look] == ' ' or self.input[look] == '\t')) look += 1;
+        } else {
+            while (look < self.input.len and self.input[look] != ':' and self.input[look] != '\n') look += 1;
+        }
+        return look < self.input.len and self.input[look] == ':';
     }
 
     fn parseSequence(self: *Parser, seq_indent: usize) Value {
@@ -215,6 +230,7 @@ const Parser = struct {
             if (key.len == 0) break;
 
             // Expect colon
+            self.skipSpaces();
             if (self.peek() != ':') break;
             self.advance(1);
 
@@ -380,6 +396,7 @@ const Parser = struct {
             if (self.peek() == '}') break;
 
             const key = self.parseKey();
+            self.skipSpaces();
             if (self.peek() == ':') {
                 self.advance(1);
             }
@@ -414,6 +431,10 @@ const Parser = struct {
 
         if (self.peek() == '{') {
             return self.parseFlowMapping();
+        }
+
+        if (self.peek() == '"' or self.peek() == '\'') {
+            return .{ .str = self.parseQuotedString() };
         }
 
         // Parse until , or ] or }
