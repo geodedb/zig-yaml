@@ -121,7 +121,7 @@ Output and API:
   `zig build --fetch=all`; `zig build --fetch` leaves it out (ENG-8268).
 - `dumpAll` and `toJson` write strings faster: they copy runs of characters that
   need no escape at once. Only strings in which about every other character needs
-  an escape take 10 to 20 % longer (ENG-8269).
+  an escape take up to a quarter longer (ENG-8269).
 
 ### Fixed
 
