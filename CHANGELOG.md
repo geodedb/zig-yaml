@@ -124,6 +124,16 @@ Output and API:
 
 ### Fixed
 
+- **Wrong results in the releases 0.1.2 to 0.1.12**: `yaml.parallel` left out
+  items without an error (ENG-8273).
+  - `parallelMapArray` did not write the last `length % 64` results for lengths
+    over 2,048 that are not a multiple of 64. They kept what was in memory.
+  - `parallelReduce` left out the last `length % 64` items for lengths over
+    32,768 that are not a multiple of 64: the sum of 100,000 items had 99,968.
+  - `parallelReduce` used `initial` once more for each part from 512 items on. The
+    result was wrong unless `initial` was neutral, such as 0 for a sum.
+  - Both left out whole parts, from 32 and 512 items on, when the thread pool was
+    nearly full because of other work.
 - `loadAllFromFile`, `loadAllFromReader` and `streamEventsFromReader` work with
   Zig 0.16. A test now compiles every public declaration (ENG-8269).
 - `dumpAll`, `toJson` and `debugJsonValue` write the `big_int` `-0` as `0`, which

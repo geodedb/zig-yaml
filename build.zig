@@ -233,6 +233,8 @@ pub fn build(b: *std.Build) void {
         parallel_tests.expect_errors = .{ .contains = "yaml.parallel needs the thread pool; build yaml without -Dthread-pool=false" };
     }
 
+    const run_parallel_tests = if (enable_tp) &b.addRunArtifact(parallel_tests).step else &parallel_tests.step;
+
     // Test step runs all tests
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -248,7 +250,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_comptime_tests.step);
     test_step.dependOn(&run_input_tests.step);
     test_step.dependOn(&run_public_api_tests.step);
-    test_step.dependOn(if (enable_tp) &b.addRunArtifact(parallel_tests).step else &parallel_tests.step);
+    test_step.dependOn(run_parallel_tests);
 
     // Separate step for just unit tests
     const unit_test_step = b.step("test-unit", "Run unit tests");
@@ -285,6 +287,10 @@ pub fn build(b: *std.Build) void {
     // Separate step for public API tests
     const public_api_test_step = b.step("test-public-api", "Compile and check every public declaration");
     public_api_test_step.dependOn(&run_public_api_tests.step);
+
+    // Separate step for parallel tests
+    const parallel_test_step = b.step("test-parallel", "Run parallel operation tests");
+    parallel_test_step.dependOn(run_parallel_tests);
 
     // YAML Test Suite runner executable
     const suite_runner = b.addExecutable(.{
