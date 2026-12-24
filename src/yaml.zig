@@ -455,6 +455,11 @@ fn mapComposerErrorToCode(err: anyerror) ErrorCode {
 /// Reads everything into memory first, then parses. Returns
 /// `error.InputTooLarge` for more than `max_bytes` bytes, and
 /// `error.ReadFailed` when the reader fails, also after a part of the input.
+///
+/// For a file, use `file.readerStreaming()`. `file.reader()` believes the size
+/// that the file system gives: it ends there without an error, so files with a
+/// size of 0, such as those in `/proc`, are empty.
+///
 /// The caller owns the returned slice and must call deinit() on each document.
 pub fn loadAllFromReader(a: std.mem.Allocator, reader: *std.Io.Reader, o: ParseOptions) ![]Document {
     const content = try readAll(a, reader, o.max_bytes);
@@ -473,7 +478,9 @@ pub fn loadAllFromFile(a: std.mem.Allocator, io: std.Io, path: []const u8, o: Pa
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
-    var reader = file.reader(io, &.{});
+    // A positional reader would end at the size that the file system gives, which
+    // is 0 for files such as those in /proc.
+    var reader = file.readerStreaming(io, &.{});
     return loadAllFromReader(a, &reader.interface, o) catch |err| switch (err) {
         error.ReadFailed => return reader.err orelse err,
         else => return err,

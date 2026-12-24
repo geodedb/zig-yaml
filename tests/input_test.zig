@@ -4,6 +4,7 @@
 //! ENG-8269: documents from files and readers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const yaml = @import("yaml");
 
 const testing = std.testing;
@@ -100,6 +101,26 @@ test "loadAllFromFile returns the error of the file system" {
     defer file.deinit();
     try testing.expectError(error.FileNotFound, yaml.loadAllFromFile(testing.allocator, testing.io, try file.path("missing.yaml"), .{}));
     try testing.expectError(error.IsDir, yaml.loadAllFromFile(testing.allocator, testing.io, try file.path(""), .{}));
+}
+
+test "loadAllFromFile reads files whose size the system gives as 0" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const path = "/proc/sys/kernel/ostype"; // Linux, and a line break
+    for ([_]usize{ 6, 100 }) |max_bytes| {
+        const docs = try yaml.loadAllFromFile(testing.allocator, testing.io, path, .{ .max_bytes = max_bytes });
+        defer free(docs);
+        try testing.expectEqual(1, docs.len);
+        try testing.expectEqualStrings("Linux", docs[0].node(docs[0].root()).s.v);
+    }
+    for ([_]usize{ 0, 1, 5 }) |max_bytes| {
+        try testing.expectError(error.InputTooLarge, yaml.loadAllFromFile(testing.allocator, testing.io, path, .{ .max_bytes = max_bytes }));
+    }
+}
+
+test "loadAllFromFile returns the error of a read that fails" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // It can be opened, but nothing is at address 0.
+    try testing.expectError(error.InputOutput, yaml.loadAllFromFile(testing.allocator, testing.io, "/proc/self/mem", .{}));
 }
 
 test "loadAllFromReader reads until the end" {

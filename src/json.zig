@@ -160,7 +160,7 @@ const JsonWriter = struct {
         var i: usize = 0;
         while (true) : (i += 1) {
             const end = chars.verbatimEnd(s, i);
-            try self.output.appendSlice(self.allocator, s[i..end]);
+            if (end > i) try self.output.appendSlice(self.allocator, s[i..end]);
             if (end == s.len) break;
             i = end;
             const c = s[i];

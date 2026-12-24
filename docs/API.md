@@ -24,7 +24,9 @@ const yaml = @import("yaml");
 The last two, and `streamEventsFromReader`, read all of the input into memory.
 They return `error.InputTooLarge` for more than `max_bytes` bytes, and never take
 a part of the input for all of it: when reading fails half-way, a reader gives
-`error.ReadFailed` and a file the error of the file system.
+`error.ReadFailed` and a file the error of the file system. For a file of your
+own, pass `file.readerStreaming(io, &buffer)`: `file.reader()` ends at the size
+that the file system gives, which is 0 for files in `/proc`.
 
 ### Usage
 
@@ -78,7 +80,7 @@ var iter = try yaml.streamEvents(allocator, input, .{});
 defer iter.deinit();
 
 while (try iter.next()) |event| {
-    // Process event
+    std.debug.print("{s}\n", .{@tagName(event)});
 }
 ```
 
