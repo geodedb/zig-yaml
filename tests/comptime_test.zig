@@ -62,6 +62,16 @@ const readable = [_][]const u8{
     "-\ta\n-\t[b]\n- c:\td\n",
     "\"a\" : 1\n",
     "a: '---'\nb: ---x\n",
+    "\u{feff}a: 1\nb: 2\n",
+    "\u{feff}--- {a: 1}\n",
+    "\u{feff}",
+    "{0: a, 0.0: b, -0.0: c, 1: d, 1.0: e, 'x': f, 1e1: g, '~x': h}\n",
+    "0755: a\n755: b\n",
+    "9223372036854775807: a\n9223372036854775808: b\n",
+    "é" ** 1024 ++ ": a\n",
+    "{\"" ++ "k" ** 1022 ++ "\": a}\n",
+    // Is no key, so that its length does not matter.
+    "- " ++ "k" ** 1100 ++ "\n- {" ++ "k" ** 1100 ++ "}\n",
 };
 
 test "ENG-8177: the compile-time parser agrees with the runtime parser" {
@@ -106,6 +116,18 @@ test "ENG-8177: the compile-time parser refuses what it cannot read" {
         .{ "- a\nb: 1\n", 2, "text after the end of the document" },
         .{ "a: 1\na: 2\n", 2, "a key that occurs twice" },
         .{ "{a: 1, 'a': 2}\n", 1, "a key that occurs twice" },
+        // The same value in two notations (ENG-8203).
+        .{ "{1: a, 0x1: b}\n", 1, "a key that occurs twice" },
+        .{ "1: a\n0o1: b\n", 2, "a key that occurs twice" },
+        .{ "{~: a, null: b}\n", 1, "a key that occurs twice" },
+        .{ "{true: 1, True: 2}\n", 1, "a key that occurs twice" },
+        .{ "{1.0: 1, 10e-1: 2}\n", 1, "a key that occurs twice" },
+        .{ "{.inf: 1, +.Inf: 2}\n", 1, "a key that occurs twice" },
+        .{ "{.nan: 1, .NaN: 2}\n", 1, "a key that occurs twice" },
+        .{ "{99999999999999999999: 1, 0x56bc75e2d630fffff: 2}\n", 1, "a key that occurs twice" },
+        .{ "a: 1\n" ++ "k" ** 1025 ++ ": 1\n", 2, "a key of more than 1024 characters" },
+        .{ "{" ++ "k" ** 1025 ++ ": 1}\n", 1, "a key of more than 1024 characters" },
+        .{ "{'" ++ "k" ** 1000 ++ "'" ++ " " ** 100 ++ ": 1}\n", 1, "a key of more than 1024 characters" },
         .{ "a:\n\tb: 1\n", 2, "a tab in the indentation" },
         .{ "a\n---\nb\n", 2, "more than one document" },
         .{ "a: @b\n", 1, "a character that cannot start a value" },

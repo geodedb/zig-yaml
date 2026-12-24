@@ -120,6 +120,38 @@ pub fn tryParse(comptime input: []const u8) Result {
     }
 }
 
+const Key = struct {
+    text: []const u8,
+    /// What it is if it is no string
+    typed: ?resolver.Typed,
+
+    /// Whether both keys have the same value. The runtime parser accepts `1`
+    /// next to `"1"`, but here `get` could not tell them apart.
+    fn isSame(self: Key, other: Key) bool {
+        if (std.mem.eql(u8, self.text, other.text)) return true;
+        const a = self.typed orelse return false;
+        const b = other.typed orelse return false;
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .null, .inf_pos, .inf_neg, .nan => true,
+            .bool => |v| v == b.bool,
+            .int => |v| v == b.int,
+            .big_int => |v| bigValue(v) == bigValue(b.big_int),
+            // Like the runtime parser, -0.0 is another key than 0.0.
+            .float => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float)),
+        };
+    }
+
+    fn bigValue(literal: integer.Literal) comptime_int {
+        var value = 0;
+        for (literal.digits) |c| {
+            const digit = std.fmt.charToDigit(c, literal.base) catch unreachable;
+            value = value * @as(comptime_int, literal.base) + @as(comptime_int, digit);
+        }
+        return if (literal.negative) -value else value;
+    }
+};
+
 /// Runs at compile time only: it builds slices with `++`.
 const Parser = struct {
     input: []const u8,
@@ -188,6 +220,10 @@ const Parser = struct {
     }
 
     fn parseDocument(self: *Parser) Error!Value {
+        if (std.mem.startsWith(u8, self.input, chars.byte_order_mark)) {
+            self.pos = chars.byte_order_mark.len;
+            self.line_start = self.pos;
+        }
         while (!self.atEnd() and self.input[self.pos] == ' ') self.pos += 1;
         if (!self.atEnd() and self.input[self.pos] == '\t') return self.fail("a tab in the indentation");
         try self.skipToText();
@@ -273,11 +309,15 @@ const Parser = struct {
         try self.enter();
         const indent = self.column();
         var pairs: []const Value.KVPair = &.{};
+        var keys: []const Key = &.{};
         while (!self.atEnd() and !self.atMarker() and self.column() == indent) {
             if (self.atSequenceEntry()) break;
             if (!try self.isAtKey()) return self.fail("expected a key with ':'");
-            const key = try self.parseKey(pairs, false);
+            const key_start = self.pos;
+            const key = try self.parseKey(keys, false);
+            keys = keys ++ [1]Key{key};
             self.skipBlanks();
+            try self.checkKeyLength(key_start);
             self.pos += 1; // the ':'
             self.skipLineEnd();
             const value = value: {
@@ -287,7 +327,7 @@ const Parser = struct {
                 const min = if (self.atSequenceEntry()) indent else indent + 1;
                 break :value try self.parseBlockNode(min);
             };
-            pairs = pairs ++ [1]Value.KVPair{.{ .key = key, .value = value }};
+            pairs = pairs ++ [1]Value.KVPair{.{ .key = key.text, .value = value }};
             try self.finishEntry(indent);
         }
         self.depth -= 1;
@@ -358,14 +398,18 @@ const Parser = struct {
         try self.enter();
         self.pos += 1;
         var pairs: []const Value.KVPair = &.{};
+        var keys: []const Key = &.{};
         while (try self.skipInFlow(min) != '}') {
             const key_line = self.line;
             const quoted = self.input[self.pos] == '"' or self.input[self.pos] == '\'';
-            const key = try self.parseKey(pairs, true);
+            const key_start = self.pos;
+            const key = try self.parseKey(keys, true);
+            keys = keys ++ [1]Key{key};
             var value: Value = .null;
             var c = try self.skipInFlow(min);
             if (c == ':') {
                 if (self.line != key_line) return self.fail("a ':' on another line than its key");
+                try self.checkKeyLength(key_start);
                 // `"a":1` needs no white space, but the plain `a:1` is a scalar.
                 const after = self.pos + 1;
                 const ends = chars.endsWordAt(self.input, after) or chars.isFlowIndicator(self.input[after]);
@@ -377,7 +421,7 @@ const Parser = struct {
                     c = try self.skipInFlow(min);
                 }
             }
-            pairs = pairs ++ [1]Value.KVPair{.{ .key = key, .value = value }};
+            pairs = pairs ++ [1]Value.KVPair{.{ .key = key.text, .value = value }};
             if (c == '}') break;
             if (c != ',') return self.fail("expected ',' or '}'");
             self.pos += 1;
@@ -387,13 +431,22 @@ const Parser = struct {
         return .{ .map = pairs };
     }
 
-    /// Parse the text of a key that is not among `pairs`.
-    fn parseKey(self: *Parser, pairs: []const Value.KVPair, in_flow: bool) Error![]const u8 {
-        const key = try self.parseScalarText(in_flow);
-        for (pairs) |pair| {
-            if (std.mem.eql(u8, pair.key, key)) return self.fail("a key that occurs twice");
+    /// Parse a key that is not among `keys`.
+    fn parseKey(self: *Parser, keys: []const Key, in_flow: bool) Error!Key {
+        const quoted = self.input[self.pos] == '"' or self.input[self.pos] == '\'';
+        const text = try self.parseScalarText(in_flow);
+        const key = Key{ .text = text, .typed = if (quoted) null else resolver.resolvePlain(.core, text) };
+        for (keys) |other| {
+            if (key.isSame(other)) return self.fail("a key that occurs twice");
         }
         return key;
+    }
+
+    /// Check the key from `start` to the `:` at the current position.
+    fn checkKeyLength(self: *Parser, start: usize) Error!void {
+        if (self.pos - start <= chars.max_key_chars) return;
+        const count = std.unicode.utf8CountCodepoints(self.input[start..self.pos]) catch return self.fail("text that is not UTF-8");
+        if (count > chars.max_key_chars) return self.fail("a key of more than 1024 characters");
     }
 
     /// Parse a scalar on one line, without its type.
