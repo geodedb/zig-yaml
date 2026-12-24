@@ -606,7 +606,7 @@ pub const QuoteStyle = emitter_mod.QuoteStyle;
 
 /// Options for YAML emission
 pub const EmitOptions = struct {
-    /// Number of spaces per indentation level
+    /// Number of spaces per indentation level, at least 1
     indent: u8 = 2,
     /// Include document start marker (---)
     doc_start: bool = true,
@@ -646,6 +646,10 @@ pub const EmitOptions = struct {
 ///
 /// ## Returns
 /// Caller-owned YAML string. Free with allocator when done.
+///
+/// ## Errors
+/// `InvalidIndent` for `indent = 0`, and `InvalidUtf8` and `InvalidInteger` for
+/// a string or big integer of the caller that YAML cannot represent.
 pub fn dumpAll(a: std.mem.Allocator, docs: []const Value, o: EmitOptions) ![]u8 {
     // Convert Values to inner format
     var inner_docs = try a.alloc(resolver_mod.Value, docs.len);

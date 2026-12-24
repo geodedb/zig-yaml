@@ -154,6 +154,7 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
 }
 
 fn writeJsonString(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), s: []const u8) !void {
+    if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
     try buffer.append(allocator, '"');
     for (s) |c| {
         switch (c) {

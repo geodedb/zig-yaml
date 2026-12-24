@@ -8,6 +8,7 @@ const std = @import("std");
 const resolver = @import("resolver.zig");
 const float_text = @import("float_text.zig");
 const integer = @import("integer.zig");
+const chars = @import("chars.zig");
 
 pub const Value = resolver.Value;
 
@@ -25,6 +26,8 @@ pub const JsonError = error{
     /// The text of a `big_int` is not `-?(0|[1-9][0-9]*)`. Values from
     /// `resolveToValue` always are.
     InvalidInteger,
+    /// A string is not valid UTF-8. Values from `resolveToValue` always are.
+    InvalidUtf8,
     /// A non-scalar (sequence/mapping) or non-finite map key cannot be
     /// represented as a JSON object key. Returned instead of silently
     /// collapsing distinct complex keys onto one placeholder key.
@@ -153,8 +156,11 @@ const JsonWriter = struct {
     }
 
     fn writeString(self: *JsonWriter, s: []const u8) !void {
+        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         try self.output.append(self.allocator, '"');
-        for (s) |c| {
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
             switch (c) {
                 '"' => try self.output.appendSlice(self.allocator, "\\\""),
                 '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
@@ -169,6 +175,9 @@ const JsonWriter = struct {
                         var buf: [6]u8 = undefined;
                         _ = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
                         try self.output.appendSlice(self.allocator, &buf);
+                    } else if (chars.escapeAt(s, i)) |escape| {
+                        try self.output.appendSlice(self.allocator, &escape.text);
+                        i += escape.len - 1;
                     } else {
                         try self.output.append(self.allocator, c);
                     }

@@ -8,6 +8,7 @@ const std = @import("std");
 const resolver = @import("resolver.zig");
 const float_text = @import("float_text.zig");
 const integer = @import("integer.zig");
+const chars = @import("chars.zig");
 
 /// Collection formatting style
 pub const CollectionStyle = enum {
@@ -32,7 +33,7 @@ pub const QuoteStyle = enum {
 
 /// Emitter options for customizing YAML output
 pub const EmitOptions = struct {
-    /// Number of spaces per indentation level
+    /// Number of spaces per indentation level, at least 1
     indent: u8 = 2,
     /// Include document start marker (---)
     doc_start: bool = true,
@@ -48,19 +49,19 @@ pub const EmitOptions = struct {
     blank_lines_between_keys: bool = false,
 };
 
-/// The longest key that the reader recognises without a `?`.
-const max_implicit_key_len = 1024;
-
-const byte_order_mark = "\xEF\xBB\xBF";
-
 pub const EmitError = error{
     OutOfMemory,
     /// The text of a `big_int` is not `-?(0|[1-9][0-9]*)`. Values from
     /// `resolveToValue` always are.
     InvalidInteger,
+    /// A string is not valid UTF-8. Values from `resolveToValue` always are.
+    InvalidUtf8,
+    /// `indent` is 0, which cannot show what is inside of a collection.
+    InvalidIndent,
 };
 
 pub fn dumpAll(allocator: std.mem.Allocator, docs: []const resolver.Value, opts: EmitOptions) EmitError![]u8 {
+    if (opts.indent == 0) return error.InvalidIndent;
     var emitter = Emitter.init(allocator, opts);
     defer emitter.deinit();
 
@@ -146,6 +147,7 @@ const Emitter = struct {
     }
 
     fn emitString(self: *Emitter, s: []const u8) EmitError!void {
+        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         switch (self.opts.quote_style) {
             .minimal => {
                 if (needsQuoting(s)) {
@@ -155,7 +157,7 @@ const Emitter = struct {
                 }
             },
             // Single quotes have no escapes, and a line break in them is folded.
-            .single => if (hasControlCharacter(s)) {
+            .single => if (needsEscapes(s)) {
                 try self.emitDoubleQuoted(s);
             } else {
                 try self.emitSingleQuoted(s);
@@ -179,7 +181,9 @@ const Emitter = struct {
 
     fn emitDoubleQuoted(self: *Emitter, s: []const u8) EmitError!void {
         try self.write("\"");
-        for (s) |c| {
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
             switch (c) {
                 '"' => try self.write("\\\""),
                 '\\' => try self.write("\\\\"),
@@ -191,7 +195,10 @@ const Emitter = struct {
                     const hex = std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{c}) catch unreachable;
                     try self.write(hex);
                 },
-                else => {
+                else => if (chars.escapeAt(s, i)) |escape| {
+                    try self.write(&escape.text);
+                    i += escape.len - 1;
+                } else {
                     self.buffer.append(self.allocator, c) catch return error.OutOfMemory;
                 },
             }
@@ -273,6 +280,11 @@ const Emitter = struct {
     }
 
     fn emitFlowSeq(self: *Emitter, items: []const resolver.Value, indent: usize) EmitError!void {
+        // Block collections cannot stand inside of flow collections.
+        const style = self.opts.collection_style;
+        defer self.opts.collection_style = style;
+        self.opts.collection_style = .flow;
+
         try self.write("[");
         const cont_indent = indent + self.opts.indent;
         for (items, 0..) |item, i| {
@@ -306,7 +318,10 @@ const Emitter = struct {
                 try self.writeIndent(indent);
             }
 
-            try self.emitBlockKey(item.k, indent);
+            if (try self.emitKey(item.k, indent)) {
+                try self.write("\n");
+                try self.writeIndent(indent);
+            }
             try self.write(":");
 
             // Emit value
@@ -321,9 +336,10 @@ const Emitter = struct {
         }
     }
 
-    /// Emit the key of a block mapping on one line. Where the reader cannot
-    /// find the `:` after it by itself, the key needs a `?` in front of it.
-    fn emitBlockKey(self: *Emitter, key: resolver.Value, indent: usize) EmitError!void {
+    /// Emit the key of a mapping on one line. Where the reader cannot find the
+    /// `:` after it by itself, the key gets a `?` in front of it. Returns
+    /// whether it did.
+    fn emitKey(self: *Emitter, key: resolver.Value, indent: usize) EmitError!bool {
         const start = self.buffer.items.len;
         const opts = self.opts;
         defer self.opts = opts;
@@ -332,10 +348,9 @@ const Emitter = struct {
         try self.emitValue(key, indent, true);
 
         // Counts bytes, of which there are at least as many as characters.
-        if (self.buffer.items.len - start <= max_implicit_key_len) return;
+        if (self.buffer.items.len - start <= chars.max_key_chars) return false;
         self.buffer.insertSlice(self.allocator, start, "? ") catch return error.OutOfMemory;
-        try self.write("\n");
-        try self.writeIndent(indent);
+        return true;
     }
 
     /// Whether `value` is written on the line where it starts.
@@ -365,6 +380,10 @@ const Emitter = struct {
     }
 
     fn emitFlowMap(self: *Emitter, items: []const resolver.ValueKVPair, indent: usize) EmitError!void {
+        const style = self.opts.collection_style;
+        defer self.opts.collection_style = style;
+        self.opts.collection_style = .flow;
+
         try self.write("{");
         const cont_indent = indent + self.opts.indent;
         for (items, 0..) |item, i| {
@@ -372,7 +391,7 @@ const Emitter = struct {
                 try self.write(",");
                 try self.flowSeparatorBreak(cont_indent);
             }
-            try self.emitValue(item.k, indent, true);
+            _ = try self.emitKey(item.k, indent);
             try self.write(": ");
             try self.emitValue(item.v, indent, true);
         }
@@ -391,9 +410,10 @@ const Emitter = struct {
     }
 };
 
-fn hasControlCharacter(s: []const u8) bool {
-    for (s) |c| {
-        if (std.ascii.isControl(c)) return true;
+/// Whether `s` has characters that only double quotes can represent.
+fn needsEscapes(s: []const u8) bool {
+    for (s, 0..) |c, i| {
+        if (std.ascii.isControl(c) or chars.escapeAt(s, i) != null) return true;
     }
     return false;
 }
@@ -431,9 +451,6 @@ fn needsQuoting(s: []const u8) bool {
     // `...` ends the document
     if (std.mem.startsWith(u8, s, "...")) return true;
 
-    // At the start of a document it would not be part of the string
-    if (std.mem.startsWith(u8, s, byte_order_mark)) return true;
-
     // Check if it looks like a number
     if (looksLikeNumber(s)) return true;
 
@@ -444,10 +461,10 @@ fn needsQuoting(s: []const u8) bool {
     }
 
     // Special characters that need quoting
+    if (needsEscapes(s)) return true;
     for (s) |c| {
         switch (c) {
-            ':', '#', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '\n', '\r', '\t' => return true,
-            0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F, 0x7F => return true,
+            ':', '#', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`' => return true,
             else => {},
         }
     }
