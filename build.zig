@@ -3,6 +3,17 @@
 
 const std = @import("std");
 
+/// The programs in examples/, each with a text that its output has to contain.
+const examples = [_]struct { name: []const u8, output: []const u8 }{
+    .{ .name = "basic_parsing", .output = "\"postgres://localhost/mydb\"" },
+    .{ .name = "document_graph", .output = "Alias: *shared" },
+    .{ .name = "emitter", .output = "Round-trip successful: parsed 1 document(s)" },
+    .{ .name = "error_handling", .output = "Error: max_depth_exceeded" },
+    .{ .name = "schema_resolution", .output = "0755 (octal)   | str            | int(493)" },
+    .{ .name = "streaming_parser", .output = "  - document1\n  - document2\n" },
+    .{ .name = "validation", .output = "Errors (4):" },
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -281,6 +292,27 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Check for compilation errors");
     check_step.dependOn(&check.step);
 
+    // Examples: `check` compiles them, `examples` and `test` also run them.
+    const examples_step = b.step("examples", "Build and run the examples");
+    for (examples) |example| {
+        const example_exe = b.addExecutable(.{
+            .name = example.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{example.name})),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        example_exe.root_module.addImport("yaml", yaml_mod);
+        check_step.dependOn(&example_exe.step);
+
+        const run_example = b.addRunArtifact(example_exe);
+        run_example.expectExitCode(0);
+        run_example.addCheck(.{ .expect_stderr_match = example.output });
+        examples_step.dependOn(&run_example.step);
+    }
+    test_step.dependOn(examples_step);
+
     // Debug runner executable
     const debug_runner = b.addExecutable(.{
         .name = "debug-test",
@@ -326,16 +358,32 @@ pub fn build(b: *std.Build) void {
     fuzz_test_step.dependOn(&run_fuzz_tests.step);
 
     // Parallel benchmark
-    const parallel_bench_step = b.step("bench-parallel", "Run parallel operations benchmark");
-    const parallel_bench_exe = b.addExecutable(.{
-        .name = "parallel_bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/parallel_bench.zig"),
-            .target = target,
-            .optimize = .ReleaseFast,
-            .imports = &.{},
-        }),
+    const parallel_bench_step = b.step("bench-parallel", "Run parallel operations benchmark (use with -Doptimize=ReleaseFast)");
+    if (parallel_mod) |pm| {
+        const parallel_bench_exe = b.addExecutable(.{
+            .name = "parallel_bench",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/parallel_bench.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }),
+        });
+        parallel_bench_exe.root_module.addImport("parallel", pm);
+        check_step.dependOn(&parallel_bench_exe.step);
+
+        const run_parallel_bench = b.addRunArtifact(parallel_bench_exe);
+        parallel_bench_step.dependOn(&run_parallel_bench.step);
+    } else {
+        parallel_bench_step.dependOn(&b.addFail("bench-parallel needs the thread pool; run it without -Dthread-pool=false").step);
+    }
+
+    // API documentation from the doc comments
+    const docs_lib = b.addLibrary(.{ .name = "yaml", .root_module = yaml_mod });
+    const install_docs = b.addInstallDirectory(.{
+        .source_dir = docs_lib.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
     });
-    const run_parallel_bench = b.addRunArtifact(parallel_bench_exe);
-    parallel_bench_step.dependOn(&run_parallel_bench.step);
+    const docs_step = b.step("docs", "Generate the API documentation in zig-out/docs");
+    docs_step.dependOn(&install_docs.step);
 }

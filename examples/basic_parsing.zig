@@ -10,8 +10,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     // Example YAML document
@@ -34,7 +34,7 @@ pub fn main() !void {
     std.debug.print("{s}\n\n", .{input});
 
     // Parse YAML documents
-    var docs = try yaml.loadAll(allocator, input, .{});
+    const docs = try yaml.loadAll(allocator, input, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
@@ -50,48 +50,47 @@ pub fn main() !void {
         defer yaml.freeValue(allocator, &value);
 
         // Print the resolved value structure
-        try printValue(value, 0);
+        printValue(value, 0);
         std.debug.print("\n", .{});
     }
 }
 
 /// Recursively print a Value with indentation
-fn printValue(value: yaml.Value, indent: usize) !void {
-    const writer = std.io.getStdErr().writer();
+fn printValue(value: yaml.Value, indent: usize) void {
     const spaces = "                                        "[0..indent];
 
     switch (value) {
-        .null => try writer.print("{s}null\n", .{spaces}),
-        .bool => |b| try writer.print("{s}{}\n", .{ spaces, b }),
-        .int => |i| try writer.print("{s}{d}\n", .{ spaces, i }),
-        .big_int => |s| try writer.print("{s}{s} (big_int)\n", .{ spaces, s }),
-        .float => |f| try writer.print("{s}{d}\n", .{ spaces, f }),
-        .inf_pos => try writer.print("{s}.inf\n", .{spaces}),
-        .inf_neg => try writer.print("{s}-.inf\n", .{spaces}),
-        .nan => try writer.print("{s}.nan\n", .{spaces}),
-        .str => |s| try writer.print("{s}\"{s}\"\n", .{ spaces, s }),
+        .null => std.debug.print("{s}null\n", .{spaces}),
+        .bool => |b| std.debug.print("{s}{}\n", .{ spaces, b }),
+        .int => |i| std.debug.print("{s}{d}\n", .{ spaces, i }),
+        .big_int => |s| std.debug.print("{s}{s} (big_int)\n", .{ spaces, s }),
+        .float => |f| std.debug.print("{s}{d}\n", .{ spaces, f }),
+        .inf_pos => std.debug.print("{s}.inf\n", .{spaces}),
+        .inf_neg => std.debug.print("{s}-.inf\n", .{spaces}),
+        .nan => std.debug.print("{s}.nan\n", .{spaces}),
+        .str => |s| std.debug.print("{s}\"{s}\"\n", .{ spaces, s }),
         .seq => |items| {
-            try writer.print("{s}[\n", .{spaces});
+            std.debug.print("{s}[\n", .{spaces});
             for (items) |item| {
-                try printValue(item, indent + 2);
+                printValue(item, indent + 2);
             }
-            try writer.print("{s}]\n", .{spaces});
+            std.debug.print("{s}]\n", .{spaces});
         },
         .map => |items| {
-            try writer.print("{s}{{\n", .{spaces});
+            std.debug.print("{s}{{\n", .{spaces});
             for (items) |kv| {
                 // Print key inline
                 switch (kv.k) {
-                    .str => |s| try writer.print("{s}  {s}:\n", .{ spaces, s }),
+                    .str => |s| std.debug.print("{s}  {s}:\n", .{ spaces, s }),
                     else => {
-                        try writer.print("{s}  ", .{spaces});
-                        try printValue(kv.k, 0);
-                        try writer.print(":\n", .{});
+                        std.debug.print("{s}  ", .{spaces});
+                        printValue(kv.k, 0);
+                        std.debug.print(":\n", .{});
                     },
                 }
-                try printValue(kv.v, indent + 4);
+                printValue(kv.v, indent + 4);
             }
-            try writer.print("{s}}}\n", .{spaces});
+            std.debug.print("{s}}}\n", .{spaces});
         },
     }
 }

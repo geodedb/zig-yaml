@@ -812,12 +812,12 @@ pub fn comptimeParseField(comptime input: []const u8, comptime field: []const u8
 
 /// Schema builder helpers
 pub const schema = struct {
-    pub const any = ValidationSchema.any;
-    pub const @"null" = ValidationSchema.null;
-    pub const @"bool" = ValidationSchema.bool;
-    pub const int = ValidationSchema.int;
-    pub const float = ValidationSchema.float;
-    pub const str = ValidationSchema.str;
+    pub const any: ValidationSchema = .any;
+    pub const @"null": ValidationSchema = .null;
+    pub const @"bool": ValidationSchema = .bool;
+    pub const int: ValidationSchema = .int;
+    pub const float: ValidationSchema = .float;
+    pub const str: ValidationSchema = .str;
 
     pub fn stringEnum(values: []const []const u8) ValidationSchema {
         return validate_mod.stringEnum(values);
@@ -1042,6 +1042,29 @@ test "yaml: error message formatting" {
     };
     const formatted_ctx = err_with_ctx.formatBuf(&buf);
     try std.testing.expectEqualStrings("reference to undefined anchor at line 3, column 8: missing_anchor", formatted_ctx);
+}
+
+test "yaml: schema constants can be fields of an object schema" {
+    const fields = [_]ValidationSchema.Field{
+        .{ .name = "a", .schema = &schema.any },
+        .{ .name = "n", .schema = &schema.null },
+        .{ .name = "b", .schema = &schema.bool },
+        .{ .name = "i", .schema = &schema.int },
+        .{ .name = "f", .schema = &schema.float },
+        .{ .name = "s", .schema = &schema.str },
+    };
+    const allocator = std.testing.allocator;
+    const docs = try loadAll(allocator, "{a: [], n: ~, b: true, i: 1, f: 1.5, s: 2}", .{});
+    defer {
+        for (docs) |*d| d.deinit();
+        allocator.free(docs);
+    }
+    const value = try resolveToValue(allocator, &docs[0], .{});
+    defer freeValue(allocator, &value);
+    var result = try validateValue(allocator, value, schema.object(&fields));
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), result.errors.len);
+    try std.testing.expectEqualStrings("$.s", result.errors[0].path);
 }
 
 test "yaml: formatError allocates string" {

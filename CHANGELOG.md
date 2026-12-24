@@ -105,9 +105,17 @@ Output and API:
 - `Document.aliasTarget` gives the node that an alias means, and
   `Document.schema` the schema with which a document was read (`yaml.composer`)
   (ENG-8175, ENG-8176).
+- `zig build examples` builds and runs the programs in `examples/`, also as a part
+  of `zig build test`, and `zig build docs` generates the API documentation
+  (ENG-8268).
 
 ### Fixed
 
+- The programs in `examples/` and `zig build bench-parallel` could not be built
+  with Zig 0.16 (ENG-8268).
+- `yaml.schema.any`, `null`, `bool`, `int`, `float` and `str` have the type
+  `yaml.ValidationSchema`, so that `&yaml.schema.str` can be the schema of a field
+  as documented. Before, that was a compile error (ENG-8268).
 - With `-Dthread-pool=false`, the tests could not be built, and using
   `yaml.parallel` failed inside of the package. The tests now run without the
   thread pool, also in CI, and `yaml.parallel` is a compile error that names the

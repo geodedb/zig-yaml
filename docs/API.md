@@ -25,7 +25,7 @@ const yaml = @import("yaml");
 
 ```zig
 // Basic parsing
-var docs = try yaml.loadAll(allocator, input, .{});
+const docs = try yaml.loadAll(allocator, input, .{});
 defer {
     for (docs) |*d| d.deinit();
     allocator.free(docs);
@@ -61,7 +61,7 @@ while (true) {
         .scalar => |s| processScalar(s.value),
         .map_start => startObject(),
         .map_end => endObject(),
-        // ...
+        else => {}, // ...
     }
 }
 ```
@@ -359,8 +359,11 @@ pub const ParseError = struct {
 const msg = try yaml.formatError(allocator, err);
 defer allocator.free(msg);
 
-// Format to writer
-try yaml.writeError(stderr, err);
+// Format to a std.Io.Writer
+var buffer: [256]u8 = undefined;
+var stderr = std.Io.File.stderr().writer(io, &buffer);
+try yaml.writeError(&stderr.interface, err);
+try stderr.interface.flush();
 ```
 
 ## Parse Options
@@ -397,8 +400,8 @@ memory is scarce.
 # Generate HTML documentation
 zig build docs
 
-# View documentation
-open zig-out/docs/index.html
+# View it at http://localhost:8000. A browser cannot load it from a file.
+python3 -m http.server --directory zig-out/docs
 ```
 
 The generated documentation includes full API details from doc comments in the source code.

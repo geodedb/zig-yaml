@@ -11,8 +11,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     // Example with anchors and aliases
@@ -77,7 +77,7 @@ pub fn main() !void {
 
     // Demonstrate direct graph traversal
     std.debug.print("=== Direct Graph Traversal ===\n", .{});
-    try traverseGraph(&docs[0]);
+    traverseGraph(&docs[0]);
 }
 
 /// Print the document graph structure
@@ -90,17 +90,14 @@ fn printDocumentGraph(doc: *const yaml.Document, allocator: std.mem.Allocator) !
 }
 
 /// Traverse the document graph directly
-fn traverseGraph(doc: *const yaml.Document) !void {
-    const writer = std.io.getStdErr().writer();
-
+fn traverseGraph(doc: *const yaml.Document) void {
     const root = doc.root();
-    try writer.print("Root node ID: {d}\n", .{root});
+    std.debug.print("Root node ID: {d}\n", .{root});
 
-    try traverseNode(doc, root, 0);
+    traverseNode(doc, root, 0);
 }
 
-fn traverseNode(doc: *const yaml.Document, node_id: yaml.NodeId, depth: usize) !void {
-    const writer = std.io.getStdErr().writer();
+fn traverseNode(doc: *const yaml.Document, node_id: yaml.NodeId, depth: usize) void {
     const indent = depth * 2;
     const spaces = "                                        "[0..@min(indent, 40)];
 
@@ -108,37 +105,37 @@ fn traverseNode(doc: *const yaml.Document, node_id: yaml.NodeId, depth: usize) !
 
     switch (node.*) {
         .s => |scalar| {
-            try writer.print("{s}[{d}] Scalar: \"{s}\"", .{ spaces, node_id, scalar.v });
+            std.debug.print("{s}[{d}] Scalar: \"{s}\"", .{ spaces, node_id, scalar.v });
             if (scalar.meta.anchor) |anchor| {
-                try writer.print(" &{s}", .{anchor});
+                std.debug.print(" &{s}", .{anchor});
             }
-            try writer.print("\n", .{});
+            std.debug.print("\n", .{});
         },
         .q => |seq| {
-            try writer.print("{s}[{d}] Sequence ({d} items)", .{ spaces, node_id, seq.items.len });
+            std.debug.print("{s}[{d}] Sequence ({d} items)", .{ spaces, node_id, seq.items.len });
             if (seq.meta.anchor) |anchor| {
-                try writer.print(" &{s}", .{anchor});
+                std.debug.print(" &{s}", .{anchor});
             }
-            try writer.print("\n", .{});
+            std.debug.print("\n", .{});
             for (seq.items) |item_id| {
-                try traverseNode(doc, item_id, depth + 1);
+                traverseNode(doc, item_id, depth + 1);
             }
         },
         .m => |map| {
-            try writer.print("{s}[{d}] Mapping ({d} pairs)", .{ spaces, node_id, map.items.len });
+            std.debug.print("{s}[{d}] Mapping ({d} pairs)", .{ spaces, node_id, map.items.len });
             if (map.meta.anchor) |anchor| {
-                try writer.print(" &{s}", .{anchor});
+                std.debug.print(" &{s}", .{anchor});
             }
-            try writer.print("\n", .{});
+            std.debug.print("\n", .{});
             for (map.items) |kv| {
-                try writer.print("{s}  Key:\n", .{spaces});
-                try traverseNode(doc, kv.k, depth + 2);
-                try writer.print("{s}  Value:\n", .{spaces});
-                try traverseNode(doc, kv.v, depth + 2);
+                std.debug.print("{s}  Key:\n", .{spaces});
+                traverseNode(doc, kv.k, depth + 2);
+                std.debug.print("{s}  Value:\n", .{spaces});
+                traverseNode(doc, kv.v, depth + 2);
             }
         },
         .a => |alias_name| {
-            try writer.print("{s}[{d}] Alias: *{s}\n", .{ spaces, node_id, alias_name });
+            std.debug.print("{s}[{d}] Alias: *{s}\n", .{ spaces, node_id, alias_name });
         },
     }
 }

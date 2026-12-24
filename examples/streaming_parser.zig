@@ -11,8 +11,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     // Example: Multi-document YAML stream
@@ -68,7 +68,7 @@ fn streamWithParser(allocator: std.mem.Allocator, input: []const u8) !void {
         };
 
         event_count += 1;
-        try printEvent(event, depth);
+        printEvent(event, depth);
 
         switch (event) {
             .stream_end => break,
@@ -110,8 +110,8 @@ fn extractNames(allocator: std.mem.Allocator, input: []const u8) !void {
     var parser = try yaml.Parser.init(allocator, input, .{});
     defer parser.deinit();
 
-    var names = std.ArrayList([]const u8).init(allocator);
-    defer names.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(allocator);
 
     var looking_for_name_value = false;
 
@@ -123,7 +123,7 @@ fn extractNames(allocator: std.mem.Allocator, input: []const u8) !void {
             .scalar => |s| {
                 if (looking_for_name_value) {
                     // This is the value after a "name" key
-                    try names.append(s.value);
+                    try names.append(allocator, s.value);
                     looking_for_name_value = false;
                 } else if (std.mem.eql(u8, s.value, "name")) {
                     // Next scalar is the name value
@@ -146,43 +146,41 @@ fn extractNames(allocator: std.mem.Allocator, input: []const u8) !void {
 }
 
 /// Print a single event with indentation
-fn printEvent(event: yaml.Event, depth: usize) !void {
-    const writer = std.io.getStdErr().writer();
+fn printEvent(event: yaml.Event, depth: usize) void {
     const indent = depth * 2;
     const spaces = "                                        "[0..@min(indent, 40)];
 
     switch (event) {
-        .stream_start => try writer.print("{s}STREAM-START\n", .{spaces}),
-        .stream_end => try writer.print("{s}STREAM-END\n", .{spaces}),
-        .doc_start => try writer.print("{s}DOC-START\n", .{spaces}),
-        .doc_end => try writer.print("{s}DOC-END\n", .{spaces}),
+        .stream_start => std.debug.print("{s}STREAM-START\n", .{spaces}),
+        .stream_end => std.debug.print("{s}STREAM-END\n", .{spaces}),
+        .doc_start => std.debug.print("{s}DOC-START\n", .{spaces}),
+        .doc_end => std.debug.print("{s}DOC-END\n", .{spaces}),
         .seq_start => |meta| {
-            try writer.print("{s}SEQ-START", .{spaces});
-            try printMeta(meta);
-            try writer.print("\n", .{});
+            std.debug.print("{s}SEQ-START", .{spaces});
+            printMeta(meta);
+            std.debug.print("\n", .{});
         },
-        .seq_end => try writer.print("{s}SEQ-END\n", .{spaces}),
+        .seq_end => std.debug.print("{s}SEQ-END\n", .{spaces}),
         .map_start => |meta| {
-            try writer.print("{s}MAP-START", .{spaces});
-            try printMeta(meta);
-            try writer.print("\n", .{});
+            std.debug.print("{s}MAP-START", .{spaces});
+            printMeta(meta);
+            std.debug.print("\n", .{});
         },
-        .map_end => try writer.print("{s}MAP-END\n", .{spaces}),
+        .map_end => std.debug.print("{s}MAP-END\n", .{spaces}),
         .scalar => |s| {
-            try writer.print("{s}SCALAR: \"{s}\"", .{ spaces, s.value });
-            try printMeta(s.meta);
-            try writer.print(" (style: {s})\n", .{@tagName(s.style)});
+            std.debug.print("{s}SCALAR: \"{s}\"", .{ spaces, s.value });
+            printMeta(s.meta);
+            std.debug.print(" (style: {s})\n", .{@tagName(s.style)});
         },
-        .alias => |name| try writer.print("{s}ALIAS: *{s}\n", .{ spaces, name }),
+        .alias => |name| std.debug.print("{s}ALIAS: *{s}\n", .{ spaces, name }),
     }
 }
 
-fn printMeta(meta: yaml.NodeMeta) !void {
-    const writer = std.io.getStdErr().writer();
+fn printMeta(meta: yaml.NodeMeta) void {
     if (meta.anchor) |anchor| {
-        try writer.print(" &{s}", .{anchor});
+        std.debug.print(" &{s}", .{anchor});
     }
     if (!std.mem.eql(u8, meta.tag, "?") and !std.mem.eql(u8, meta.tag, "!")) {
-        try writer.print(" <{s}>", .{meta.tag});
+        std.debug.print(" <{s}>", .{meta.tag});
     }
 }

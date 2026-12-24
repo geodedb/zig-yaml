@@ -176,6 +176,9 @@ zig build test-unit
 
 # Run acceptance tests only
 zig build test-accept
+
+# Build and run the programs in examples/ (also a part of `zig build test`)
+zig build examples
 ```
 
 ## Design Rationale

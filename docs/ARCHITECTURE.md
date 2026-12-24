@@ -250,7 +250,7 @@ starts with a marker, and a token that no node consumes is an error.
 
 ```zig
 // Documents
-var docs = try yaml.loadAll(allocator, input, .{});
+const docs = try yaml.loadAll(allocator, input, .{});
 defer {
     for (docs) |*d| d.deinit();
     allocator.free(docs);
