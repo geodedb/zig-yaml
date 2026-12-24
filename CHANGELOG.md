@@ -134,7 +134,8 @@ Output and API:
   - `parallelReduce` used `initial` once more for each part from 512 items on. The
     result was wrong unless `initial` was neutral, such as 0 for a sum.
   - Both left out whole parts, from 32 and 512 items on, when the thread pool was
-    nearly full because of other work.
+    nearly full because of other work, or when another thread shut the pool down
+    with `.cancel_pending`. After any shutdown, they could crash.
 - `loadAllFromFile`, `loadAllFromReader` and `streamEventsFromReader` work with
   Zig 0.16. A test now compiles every public declaration (ENG-8269).
 - `dumpAll`, `toJson` and `debugJsonValue` write the `big_int` `-0` as `0`, which

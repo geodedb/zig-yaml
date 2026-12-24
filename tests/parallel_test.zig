@@ -118,39 +118,88 @@ const Gate = struct {
     }
 };
 
+const Task = std.meta.Child(@typeInfo(@TypeOf(std.meta.Child(@TypeOf(parallel.getPool())).submitBatch)).@"fn".params[1].type.?);
+const TaskContext = @typeInfo(std.meta.Child(@FieldType(Task, "task_fn"))).@"fn".params[1].type.?;
+
+fn hold(_: *anyopaque, _: TaskContext) void {
+    Gate.hold();
+}
+
+/// Take `n` places in the pool until the gate opens. A place can stay taken for
+/// a moment after its task is done, so try again until all are in.
+fn takePlaces(group: anytype, n: usize) !void {
+    const pool = parallel.getPool();
+    const tasks: [1024]Task = @splat(.{ .task_fn = &hold, .ctx = @ptrCast(&Gate.is_open) });
+    var taken: usize = 0;
+    while (taken < n) {
+        const result = pool.submitBatch(tasks[taken..n], .{ .wait_group = group }) catch |err| switch (err) {
+            error.QueueFull, error.TaskPoolExhausted => {
+                std.Thread.yield() catch {};
+                continue;
+            },
+            else => return err,
+        };
+        taken += result.submitted;
+    }
+}
+
 test "ENG-8273: a full or nearly full pool loses no items" {
     defer parallel.deinitPool();
     const items = try numbers(100_000);
     defer testing.allocator.free(items);
-
-    const pool = parallel.getPool();
-    const Hold = std.meta.Child(@FieldType(BatchTask(@TypeOf(pool)), "task_fn"));
-    const Holder = struct {
-        fn run(_: *anyopaque, _: @typeInfo(Hold).@"fn".params[1].type.?) void {
-            Gate.hold();
-        }
-    };
-    var tasks: [1024]BatchTask(@TypeOf(pool)) = @splat(.{ .task_fn = &Holder.run, .ctx = @ptrCast(&Gate.is_open) });
 
     // The pool has 1024 places, and the functions make up to 64 tasks.
     for ([_]usize{ 0, 1, 20, 63 }) |free| {
         errdefer std.debug.print("{d} free places\n", .{free});
         for ([_]bool{ true, false }) |map| {
             Gate.close();
-            var held = pool.waitGroup();
-            const result = try pool.submitBatch(tasks[free..], .{ .wait_group = &held });
+            var held = parallel.getPool().waitGroup();
             defer held.wait();
-            try testing.expectEqual(tasks.len - free, result.submitted);
-            if (map) {
-                try expectDoubled(items, Gate.openAndDouble);
-            } else {
-                try testing.expectEqual(10 + 99_999 * 50_000, parallel.parallelReduce(i64, items, 10, Gate.openAndAdd));
-            }
+            try takePlaces(&held, 1024 - free);
+            try expectAllItems(items, map);
         }
     }
 }
 
-fn BatchTask(comptime Pool: type) type {
-    const Tasks = @typeInfo(@TypeOf(std.meta.Child(Pool).submitBatch)).@"fn".params[1].type.?;
-    return std.meta.Child(Tasks);
+fn expectAllItems(items: []const i64, map: bool) !void {
+    if (map) return expectDoubled(items, Gate.openAndDouble);
+    try testing.expectEqual(10 + 99_999 * 50_000, parallel.parallelReduce(i64, items, 10, Gate.openAndAdd));
+}
+
+/// Shut the pool down when `total` tasks came in and `waiting` of them wait,
+/// without running those.
+fn cancelAt(total: usize, waiting: usize) void {
+    const pool = parallel.getPool();
+    while (Gate.now() < Gate.deadline) {
+        const stats = pool.statsSnapshot();
+        if (stats.submitted >= total and stats.queue_depth_current >= waiting) break;
+        std.Thread.yield() catch {};
+    }
+    pool.shutdown(.cancel_pending, null) catch {};
+}
+
+test "ENG-8273: tasks that a shutdown cancels lose no items" {
+    const items = try numbers(100_000);
+    defer testing.allocator.free(items);
+    for ([_]bool{ true, false }) |map| {
+        defer parallel.deinitPool();
+        Gate.close();
+        var held = parallel.getPool().waitGroup();
+        defer held.wait();
+        // Every thread of the pool, at most 64, holds, so the 64 tasks for the
+        // items wait until the shutdown.
+        try takePlaces(&held, 64);
+        const thread = try std.Thread.spawn(.{}, cancelAt, .{ 64 + 64, 64 });
+        defer thread.join();
+        try expectAllItems(items, map);
+    }
+}
+
+test "ENG-8273: a pool that is shut down loses no items" {
+    defer parallel.deinitPool();
+    const items = try numbers(100_000);
+    defer testing.allocator.free(items);
+    try parallel.getPool().shutdown(.drain, null);
+    try expectAllItems(items, true);
+    try expectAllItems(items, false);
 }

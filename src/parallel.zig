@@ -66,21 +66,31 @@ const Split = struct {
 /// all are done.
 fn runChunks(comptime Chunk: type, chunks: []Chunk) void {
     const Task = struct {
+        chunk: *Chunk,
+        is_done: bool = false,
+
         fn run(ctx: *anyopaque, _: *tp.TaskContext) void {
-            const chunk: *Chunk = @ptrCast(@alignCast(ctx));
-            chunk.process();
+            const task: *@This() = @ptrCast(@alignCast(ctx));
+            task.chunk.process();
+            task.is_done = true;
         }
     };
+    var tasks: [MAX_CHUNKS]Task = undefined;
     var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-    for (chunks, batch[0..chunks.len]) |*chunk, *task| task.* = .{ .task_fn = &Task.run, .ctx = @ptrCast(chunk) };
+    for (chunks, tasks[0..chunks.len], batch[0..chunks.len]) |*chunk, *task, *entry| {
+        task.* = .{ .chunk = chunk };
+        entry.* = .{ .task_fn = &Task.run, .ctx = @ptrCast(task) };
+    }
 
-    const pool = getPool();
-    var wg = pool.waitGroup();
+    // Not from pool.waitGroup(), which needs a pool that is not shut down.
+    var wg: tp.WaitGroup = .{};
     // A full pool takes only the first tasks, without an error. With an error it
     // has taken none.
-    const submitted = if (pool.submitBatch(batch[0..chunks.len], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
+    const submitted = if (getPool().submitBatch(batch[0..chunks.len], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
     for (chunks[submitted..]) |*chunk| chunk.process();
     wg.wait();
+    // A shutdown of the pool can cancel tasks, which also ends the wait.
+    for (tasks[0..submitted]) |task| if (!task.is_done) task.chunk.process();
 }
 
 /// Set each item of `results` to `mapFn` of the item of `items` at the same
