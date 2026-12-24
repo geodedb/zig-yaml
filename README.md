@@ -53,8 +53,8 @@ exe.root_module.addImport("yaml", yaml.module("yaml"));
 
 Parsing and writing do not need the thread pool. Leave it out with
 `.@"thread-pool" = false` next to `.optimize`, or with `-Dthread-pool=false` when
-building this package. Using `yaml.parallel` is then a compile error. Zig still
-downloads the thread pool.
+building this package. Using `yaml.parallel` is then a compile error, and Zig
+does not download the thread pool.
 
 ## Quick Start
 

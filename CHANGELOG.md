@@ -109,6 +109,12 @@ Output and API:
   of `zig build test`, and `zig build docs` generates the API documentation
   (ENG-8268).
 
+### Changed
+
+- The thread pool is a lazy dependency: Zig downloads it only when it is used, so
+  not with `-Dthread-pool=false`. To download it in advance, use
+  `zig build --fetch=all`; `zig build --fetch` leaves it out (ENG-8268).
+
 ### Fixed
 
 - The programs in `examples/` and `zig build bench-parallel` could not be built

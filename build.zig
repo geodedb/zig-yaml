@@ -27,12 +27,13 @@ pub fn build(b: *std.Build) void {
     build_info.addOption(bool, "thread_pool", enable_tp);
     const build_info_mod = build_info.createModule();
 
-    // Get thread_pool dependency if enabled
+    // Get thread_pool dependency if enabled. It is lazy: while it is not fetched,
+    // this is null, and Zig fetches it and runs this function again.
     const tp_mod: ?*std.Build.Module = if (enable_tp) blk: {
-        const tp_dep = b.dependency("thread_pool", .{
+        const tp_dep = b.lazyDependency("thread_pool", .{
             .target = target,
             .optimize = optimize,
-        });
+        }) orelse break :blk null;
         break :blk tp_dep.module("thread_pool");
     } else null;
 
