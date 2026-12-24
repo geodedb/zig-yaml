@@ -209,3 +209,41 @@ test "ENG-8177: empty lines before the text of a block scalar are kept" {
     // More spaces than the text would make the indentation unclear.
     try expectRefused(&.{"|\n    \n  a\n"});
 }
+
+test "ENG-8203: a tag ends at white space, and text after it is not lost" {
+    try expectRefused(&.{
+        "a: !!int\"5\"\n",
+        "- !!str\"? x\"\n",
+        "a: !\"x\"\n",
+        "!a\\b c\n",
+        "!a|b c\n",
+        "!a`b c\n",
+        "!a^b c\n",
+        "!é c\n",
+        "!a\x01b c\n",
+        "!!str{a: b}\n",
+        "[!!str\"a\"]\n",
+        // An escape has two hexadecimal digits.
+        "!a%4 b\n",
+        "!a%4g b\n",
+        "!a%+1 b\n",
+        // The same in verbatim tags and directives.
+        "!<a\"b> c\n",
+        "!<a%4> c\n",
+        "!<é> c\n",
+        "!<> c\n",
+        "%TAG !a\"b! x:\n--- !a\"b!c d\n",
+        "%TAG !e! x\"y:\n--- !e!c d\n",
+        "%TAG !e! ,x\n--- !e!c d\n",
+    });
+    try expectCases(&.{
+        .{ "a: !!int \"5\"\n", "{\"@\":[[\"a\",5]]}" },
+        .{ "[!!str 1, !!str, !!str]\n", "[\"1\",\"\",\"\"]" },
+        .{ "{a: !!str}\n", "{\"@\":[[\"a\",\"\"]]}" },
+        .{ "- !!str\n- !x-1#;/?:@&=+$_.~*'()%41 b\n", "[\"\",\"b\"]" },
+        .{ "- !<tag:yaml.org,2002:str> 1\n- !<!a[b],c> d\n", "[\"1\",\"d\"]" },
+        .{ "%TAG !e-1! !p,[x]\n--- !e-1!c d\n", "\"d\"" },
+        .{ "%TAG ! tag:x,2000:\n--- !c d\n", "\"d\"" },
+        .{ "%TAG !! tag:x,2000:\n--- !!int d\n", "\"d\"" },
+    });
+}

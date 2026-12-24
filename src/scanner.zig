@@ -83,10 +83,10 @@ pub const ScanError = error{
 } || limits.LimitError;
 
 const core_tag_prefix = "tag:yaml.org,2002:";
-const byte_order_mark = "\xEF\xBB\xBF";
+const byte_order_mark = chars.byte_order_mark;
 
 /// The most characters between the start of a key without `?` and its `:`.
-const max_key_chars = 1024;
+const max_key_chars = chars.max_key_chars;
 
 /// A node that may turn out to be a key.
 const Key = struct {
@@ -654,7 +654,7 @@ pub const Scanner = struct {
         var handle: []const u8 = "!";
         var suffix: []const u8 = "";
         if (end < input.len and input[end] == '<') {
-            const close = std.mem.indexOfAnyPos(u8, input, end, "> \t\r\n") orelse input.len;
+            const close = chars.uriEnd(input, end + 1, chars.isUriChar);
             if (close == input.len or input[close] != '>' or close == end + 1) {
                 return self.fail(error.InvalidTagHandle, "in verbatim tag");
             }
@@ -662,11 +662,12 @@ pub const Scanner = struct {
             suffix = input[end + 1 .. close];
             end = close + 1;
         } else {
-            while (end < input.len and isTagChar(input[end]) and input[end] != '!') end += 1;
+            end = chars.uriEnd(input, end, chars.isTagChar);
             if (end < input.len and input[end] == '!') {
                 end += 1;
                 handle = input[start..end];
-                while (end < input.len and isTagChar(input[end])) end += 1;
+                if (!isTagHandle(handle)) return self.fail(error.InvalidTagHandle, "in the handle of a tag");
+                end = chars.uriEnd(input, end, chars.isTagChar);
                 if (end == start + handle.len) return self.fail(error.InvalidTagHandle, "tag without a suffix");
             }
             suffix = input[start + handle.len .. end];
@@ -705,9 +706,7 @@ pub const Scanner = struct {
                     i += 1;
                     continue;
                 }
-                if (suffix.len - i < 3) return self.fail(error.InvalidTagHandle, "in the escape of a tag");
-                tag[len] = std.fmt.parseInt(u8, suffix[i + 1 ..][0..2], 16) catch
-                    return self.fail(error.InvalidTagHandle, "in the escape of a tag");
+                tag[len] = @intCast(chars.hexDigits(suffix, i + 1, 2).?);
                 i += 3;
             }
             if (!std.unicode.utf8ValidateSlice(tag[prefix.len..len])) {
@@ -792,8 +791,7 @@ pub const Scanner = struct {
         const handle = self.directiveWord();
         self.skipBlanks();
         const prefix = self.directiveWord();
-        const valid_handle = handle.len > 0 and handle[0] == '!' and handle[handle.len - 1] == '!';
-        if (!valid_handle or prefix.len == 0) return self.fail(error.InvalidDirective, "in %TAG directive");
+        if (!isTagHandle(handle) or !isTagPrefix(prefix)) return self.fail(error.InvalidDirective, "in %TAG directive");
         try self.tag_directives.put(handle, prefix);
     }
 };
@@ -804,6 +802,17 @@ fn isAnchorChar(c: u8) bool {
     return !chars.isBlankOrBreak(c) and !chars.isFlowIndicator(c);
 }
 
-fn isTagChar(c: u8) bool {
-    return isAnchorChar(c) and c != '<' and c != '>';
+/// `!`, `!!` or `!name!`
+fn isTagHandle(text: []const u8) bool {
+    if (text.len == 0 or text[0] != '!' or text[text.len - 1] != '!') return false;
+    if (text.len == 1) return true;
+    for (text[1 .. text.len - 1]) |c| {
+        if (!chars.isWordChar(c)) return false;
+    }
+    return true;
+}
+
+fn isTagPrefix(text: []const u8) bool {
+    if (text.len == 0 or chars.isFlowIndicator(text[0])) return false;
+    return chars.uriEnd(text, 0, chars.isUriChar) == text.len;
 }

@@ -219,9 +219,9 @@ test "ENG-8176: the graph dump uses the schema of the document and escapes names
         const expected = try std.fmt.allocPrint(arena, "{{\"d\":[{{\"k\":\"s\",\"t\":\"{s}\",\"v\":\"yes\"}}]}}", .{case[1]});
         try testing.expectEqualStrings(expected, try yaml.debugJsonGraph(arena, docs));
     }
-    const docs = try yaml.loadAll(arena, "- &a\"b !<x\\y> 1\n- *a\"b\n", .{});
+    const docs = try yaml.loadAll(arena, "- &a\"b !x%5Cy 1\n- *a\"b\n", .{});
     try testing.expectEqualStrings(
-        "{\"d\":[{\"k\":\"q\",\"i\":[{\"k\":\"s\",\"t\":\"x\\\\y\",\"v\":\"1\",\"a\":\"a\\\"b\"},{\"k\":\"*\",\"r\":\"a\\\"b\"}]}]}",
+        "{\"d\":[{\"k\":\"q\",\"i\":[{\"k\":\"s\",\"t\":\"!x\\\\y\",\"v\":\"1\",\"a\":\"a\\\"b\"},{\"k\":\"*\",\"r\":\"a\\\"b\"}]}]}",
         try yaml.debugJsonGraph(arena, docs),
     );
 }

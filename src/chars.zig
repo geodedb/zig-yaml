@@ -6,6 +6,11 @@
 
 const std = @import("std");
 
+pub const byte_order_mark = "\xEF\xBB\xBF";
+
+/// The most characters of a key without `?`.
+pub const max_key_chars = 1024;
+
 /// White space inside of a line (s-white).
 pub fn isBlank(c: u8) bool {
     return c == ' ' or c == '\t';
@@ -25,6 +30,40 @@ pub fn isFlowIndicator(c: u8) bool {
         ',', '[', ']', '{', '}' => true,
         else => false,
     };
+}
+
+/// Characters of the name in a tag handle `!name!` (ns-word-char).
+pub fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-';
+}
+
+/// Characters of a verbatim tag or a tag prefix (ns-uri-char), without the
+/// escapes that start with `%`.
+pub fn isUriChar(c: u8) bool {
+    return isWordChar(c) or switch (c) {
+        '#', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '!', '~', '*', '\'', '(', ')', '[', ']' => true,
+        else => false,
+    };
+}
+
+/// Characters of a tag after its handle (ns-tag-char), without the escapes.
+pub fn isTagChar(c: u8) bool {
+    return isUriChar(c) and c != '!' and !isFlowIndicator(c);
+}
+
+/// The end of the characters in `class`, and escapes `%xx`, from `start` on.
+pub fn uriEnd(input: []const u8, start: usize, class: *const fn (u8) bool) usize {
+    var pos = start;
+    while (pos < input.len) {
+        if (input[pos] == '%') {
+            if (hexDigits(input, pos + 1, 2) == null) break;
+            pos += 3;
+        } else {
+            if (!class(input[pos])) break;
+            pos += 1;
+        }
+    }
+    return pos;
 }
 
 /// Whether white space, a line break or the end of the input is at `pos`.
@@ -110,4 +149,31 @@ pub fn hexDigits(input: []const u8, start: usize, digits: usize) ?u21 {
         value = value << 4 | (std.fmt.charToDigit(c, 16) catch return null);
     }
     return std.math.cast(u21, value);
+}
+
+pub const Escape = struct {
+    /// The number of bytes that it stands for.
+    len: usize,
+    /// Valid in JSON and in double-quoted scalars.
+    text: [6]u8,
+};
+
+/// How to write the character at `pos` of valid UTF-8 if it is one of those
+/// outside of ASCII that cannot stand for themselves: control characters, line
+/// separators (line breaks in YAML 1.1 and JavaScript), byte order marks, and
+/// U+FFFE and U+FFFF.
+pub fn escapeAt(text: []const u8, pos: usize) ?Escape {
+    const len: usize = switch (text[pos]) {
+        0xC2 => 2,
+        0xE2, 0xEF => 3,
+        else => return null,
+    };
+    const code_point = std.unicode.utf8Decode(text[pos..][0..len]) catch unreachable;
+    switch (code_point) {
+        0x80...0x9F, 0x2028, 0x2029, 0xFEFF, 0xFFFE, 0xFFFF => {},
+        else => return null,
+    }
+    var escape = Escape{ .len = len, .text = undefined };
+    _ = std.fmt.bufPrint(&escape.text, "\\u{X:0>4}", .{code_point}) catch unreachable;
+    return escape;
 }
