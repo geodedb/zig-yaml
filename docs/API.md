@@ -18,8 +18,13 @@ const yaml = @import("yaml");
 |----------|-------------|
 | `loadAll(allocator, input, options)` | Parse all YAML documents from a string |
 | `loadAllWithDetails(allocator, input, options)` | Parse with detailed error information |
-| `loadAllFromFile(allocator, path, options)` | Parse all documents from a file |
-| `loadAllFromReader(allocator, reader, options)` | Parse from a reader |
+| `loadAllFromFile(allocator, io, path, options)` | Parse all documents from a file |
+| `loadAllFromReader(allocator, reader, options)` | Parse from a `*std.Io.Reader` |
+
+The last two, and `streamEventsFromReader`, read all of the input into memory.
+They return `error.InputTooLarge` for more than `max_bytes` bytes, and never take
+a part of the input for all of it: when reading fails half-way, a reader gives
+`error.ReadFailed` and a file the error of the file system.
 
 ### Usage
 
@@ -76,6 +81,9 @@ while (try iter.next()) |event| {
     // Process event
 }
 ```
+
+`streamEventsFromReader(allocator, reader, options)` gives an `OwnedEventIterator`,
+which also owns the text: use its field `iterator`, and `deinit(allocator)`.
 
 ### Events
 

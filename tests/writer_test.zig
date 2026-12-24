@@ -202,3 +202,46 @@ test "ENG-8203: line separators, control characters and byte order marks are esc
     defer parsed.deinit();
     try testing.expectEqualStrings(text, parsed.value);
 }
+
+test "a big_int has no negative zero" {
+    const a = testing.allocator;
+    const zero: Value = .{ .big_int = "-0" };
+    const text = try yaml.dumpAll(a, &.{zero}, .{ .doc_start = false, .doc_end = false });
+    defer a.free(text);
+    try testing.expectEqualStrings("0\n", text);
+    const json = try yaml.toJson(a, zero, .{});
+    defer a.free(json);
+    try testing.expectEqualStrings("0", json);
+    const debug = try yaml.debugJsonValue(a, &.{zero});
+    defer a.free(debug);
+    try testing.expect(std.mem.indexOf(u8, debug, "-") == null);
+}
+
+test "every character survives in strings, next to others and alone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var text: std.ArrayList(u8) = .empty;
+    var code_point: u21 = 0;
+    while (code_point < 0x11000) : (code_point += 1) {
+        if (code_point >= 0xD800 and code_point < 0xE000) continue;
+        var buf: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(code_point, &buf);
+        try text.appendSlice(arena, buf[0..len]);
+        if (code_point % 3 == 0) try text.appendSlice(arena, "ab");
+    }
+    const value: Value = .{ .str = text.items };
+
+    const json = try yaml.toJson(arena, value, .{});
+    try testing.expectEqualStrings(text.items, try std.json.parseFromSliceLeaky([]const u8, arena, json, .{}));
+    const opts: yaml.EmitOptions = .{ .quote_style = .double };
+    try expectSurvives(arena, value, opts);
+
+    const written = try yaml.dumpAll(arena, &.{value}, opts);
+    for ([_][]const u8{ json, written }) |output| {
+        for ([_][]const u8{ "\u{85}", "\u{9F}", "\u{2028}", "\u{2029}", "\u{FEFF}", "\u{FFFE}", "\u{FFFF}", "\x00", "\x1F" }) |raw| {
+            try testing.expect(std.mem.indexOf(u8, output, raw) == null);
+        }
+    }
+}

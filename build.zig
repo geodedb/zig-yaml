@@ -193,6 +193,32 @@ pub fn build(b: *std.Build) void {
 
     const run_work_bound_tests = b.addRunArtifact(work_bound_tests);
 
+    // File and reader tests (tests/input_test.zig)
+    const input_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/input_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    input_tests.root_module.addImport("yaml", yaml_mod);
+
+    const run_input_tests = b.addRunArtifact(input_tests);
+
+    // Public API tests (tests/public_api_test.zig): every public declaration
+    // compiles.
+    const public_api_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/public_api_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    public_api_tests.root_module.addImport("yaml", yaml_mod);
+    public_api_tests.root_module.addImport("options", build_info_mod);
+
+    const run_public_api_tests = b.addRunArtifact(public_api_tests);
+
     // Parallel tests (tests/parallel_test.zig). Without the thread pool, they
     // have to be refused with this error.
     const parallel_tests = b.addTest(.{
@@ -220,6 +246,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_typed_scalar_tests.step);
     test_step.dependOn(&run_writer_tests.step);
     test_step.dependOn(&run_comptime_tests.step);
+    test_step.dependOn(&run_input_tests.step);
+    test_step.dependOn(&run_public_api_tests.step);
     test_step.dependOn(if (enable_tp) &b.addRunArtifact(parallel_tests).step else &parallel_tests.step);
 
     // Separate step for just unit tests
@@ -249,6 +277,14 @@ pub fn build(b: *std.Build) void {
     // Separate step for work bound tests
     const work_bound_test_step = b.step("test-work-bound", "Run bounded-work tests");
     work_bound_test_step.dependOn(&run_work_bound_tests.step);
+
+    // Separate step for file and reader tests
+    const input_test_step = b.step("test-input", "Run file and reader tests");
+    input_test_step.dependOn(&run_input_tests.step);
+
+    // Separate step for public API tests
+    const public_api_test_step = b.step("test-public-api", "Compile and check every public declaration");
+    public_api_test_step.dependOn(&run_public_api_tests.step);
 
     // YAML Test Suite runner executable
     const suite_runner = b.addExecutable(.{

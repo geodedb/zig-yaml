@@ -88,7 +88,7 @@ robustness risk), Low (polish / minor correctness edge / docs).
 | QUAL-0014 | Low | docs | Open | `pending_key` scanner field is dead state; many scanner state fields are undocumented |
 | QUAL-0015 | Low | maintainability | Open | `scanNextToken` is a ~400-line monolith with deeply duplicated tab/`:` validation |
 | QUAL-0016 | Low | api | Open | `loadAll` duplicates document-move logic already present in `composer.loadAll` |
-| QUAL-0017 | Low | docs | Open | Public reader/file APIs depend on caller's `reader()` shape with no documented contract |
+| QUAL-0017 | Low | docs | Resolved | Public reader/file APIs depend on caller's `reader()` shape with no documented contract |
 | QUAL-0018 | Low | reliability | Resolved | `unique_keys` dedups on raw scalar text, not canonical/resolved key value |
 | QUAL-0019 | Low | performance | Open | Resolver alias-cache removal can quadratically re-materialize heavily-reused anchors |
 | QUAL-0020 | Low | tooling | Open | Incremental `.zig-cache` state can wedge `zig build test`; full clean needed to trust green |
@@ -762,7 +762,8 @@ docs, and clears the internal list; call it from both `loadAll` and
 
 ## QUAL-0017 — Reader/file APIs depend on undocumented `reader()` shape
 
-- **Status:** Open
+- **Status:** Resolved (ENG-8269: the functions take a `*std.Io.Reader` or a
+  `std.Io` and a path; tests in `tests/input_test.zig`)
 - **Severity:** Low
 - **Category:** docs
 - **Location:** `src/yaml.zig:441-456, 494-510`

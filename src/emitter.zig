@@ -123,8 +123,7 @@ const Emitter = struct {
             },
             .big_int => |s| {
                 // The text could otherwise bring nodes of its own.
-                if (!integer.isDecimal(s)) return error.InvalidInteger;
-                try self.write(s);
+                try self.write(integer.canonical(s) orelse return error.InvalidInteger);
             },
             .float => |f| try self.emitFloat(f),
             .inf_pos => try self.write(".inf"),
@@ -168,21 +167,25 @@ const Emitter = struct {
 
     fn emitSingleQuoted(self: *Emitter, s: []const u8) EmitError!void {
         try self.write("'");
-        for (s) |c| {
-            if (c == '\'') {
-                // Single quotes are escaped by doubling in YAML
-                try self.write("''");
-            } else {
-                self.buffer.append(self.allocator, c) catch return error.OutOfMemory;
-            }
+        // Single quotes are escaped by doubling in YAML
+        var rest = s;
+        while (std.mem.indexOfScalar(u8, rest, '\'')) |quote| {
+            try self.write(rest[0..quote]);
+            try self.write("''");
+            rest = rest[quote + 1 ..];
         }
+        try self.write(rest);
         try self.write("'");
     }
 
     fn emitDoubleQuoted(self: *Emitter, s: []const u8) EmitError!void {
         try self.write("\"");
         var i: usize = 0;
-        while (i < s.len) : (i += 1) {
+        while (true) : (i += 1) {
+            const end = chars.verbatimEnd(s, i);
+            try self.write(s[i..end]);
+            if (end == s.len) break;
+            i = end;
             const c = s[i];
             switch (c) {
                 '"' => try self.write("\\\""),
@@ -412,11 +415,23 @@ const Emitter = struct {
 
 /// Whether `s` has characters that only double quotes can represent.
 fn needsEscapes(s: []const u8) bool {
-    for (s, 0..) |c, i| {
-        if (std.ascii.isControl(c) or chars.escapeAt(s, i) != null) return true;
+    var i = chars.verbatimEnd(s, 0);
+    while (i < s.len) : (i = chars.verbatimEnd(s, i + 1)) {
+        if (std.ascii.isControl(s[i]) or chars.escapeAt(s, i) != null) return true;
     }
     return false;
 }
+
+/// What each byte means for a string without quotes. A table, because this is
+/// looked up for every byte that is written.
+const plain_class = blk: {
+    const Class = enum { plain, quoted, maybe_escaped };
+    var table: [256]Class = @splat(.plain);
+    for (0..0x20) |c| table[c] = .quoted;
+    for (":#[]{},&*!|>'\"%@`\x7F") |c| table[c] = .quoted;
+    for ([_]u8{ 0xC2, 0xE2, 0xEF }) |c| table[c] = .maybe_escaped;
+    break :blk table;
+};
 
 fn needsQuoting(s: []const u8) bool {
     if (s.len == 0) return true;
@@ -460,12 +475,12 @@ fn needsQuoting(s: []const u8) bool {
         if (resolver.resolvePlain(schema, s) != null) return true;
     }
 
-    // Special characters that need quoting
-    if (needsEscapes(s)) return true;
-    for (s) |c| {
-        switch (c) {
-            ':', '#', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`' => return true,
-            else => {},
+    // Special characters that need quoting, or an escape
+    for (s, 0..) |c, i| {
+        switch (plain_class[c]) {
+            .plain => {},
+            .quoted => return true,
+            .maybe_escaped => if (chars.escapeAt(s, i) != null) return true,
         }
     }
 

@@ -13,8 +13,9 @@ These change values or errors for existing documents and callers.
 
 Requirements:
 
-- The minimum version of Zig is 0.16.0. The package could not be built with 0.15
-  before either, because its thread pool needs 0.16.0 (ENG-8265).
+- The minimum version of Zig is 0.16.0 (ENG-8265). Before, the package named
+  0.15.1, but only programs that just parse and write could be built with it: the
+  thread pool needs 0.16.0.
 
 Types of scalars:
 
@@ -80,6 +81,10 @@ Structure and errors:
 
 Output and API:
 
+- `loadAllFromFile` takes a `std.Io` after the allocator, and `loadAllFromReader`
+  and `streamEventsFromReader` a `*std.Io.Reader`. None of them compiled with Zig
+  0.16. For more than `max_bytes` bytes they return `error.InputTooLarge`
+  (ENG-8269).
 - `toJson` and `toJsonArray` return `error.DuplicateKey` when two keys of a
   mapping have the same text in JSON, such as `1` and `"1"`. Before, they wrote
   the key twice (ENG-8166).
@@ -114,9 +119,15 @@ Output and API:
 - The thread pool is a lazy dependency: Zig downloads it only when it is used, so
   not with `-Dthread-pool=false`. To download it in advance, use
   `zig build --fetch=all`; `zig build --fetch` leaves it out (ENG-8268).
+- `dumpAll` and `toJson` write strings faster: they copy runs of characters that
+  need no escape at once (ENG-8269).
 
 ### Fixed
 
+- `loadAllFromFile`, `loadAllFromReader` and `streamEventsFromReader` work with
+  Zig 0.16. A test now compiles every public declaration (ENG-8269).
+- `dumpAll`, `toJson` and `debugJsonValue` write the `big_int` `-0` as `0`, which
+  JSON readers do not take for a float (ENG-8269).
 - The programs in `examples/` and `zig build bench-parallel` could not be built
   with Zig 0.16 (ENG-8268).
 - `yaml.schema.any`, `null`, `bool`, `int`, `float` and `str` have the type

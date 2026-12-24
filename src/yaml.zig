@@ -450,24 +450,42 @@ fn mapComposerErrorToCode(err: anyerror) ErrorCode {
     };
 }
 
-/// Load all YAML documents from a reader.
-/// Reads all content into memory first, then parses.
+/// Load all YAML documents from the rest of `reader`.
+///
+/// Reads everything into memory first, then parses. Returns
+/// `error.InputTooLarge` for more than `max_bytes` bytes, and
+/// `error.ReadFailed` when the reader fails, also after a part of the input.
 /// The caller owns the returned slice and must call deinit() on each document.
-pub fn loadAllFromReader(a: std.mem.Allocator, reader: anytype, o: ParseOptions) ![]Document {
-    // Read all content into a buffer
-    const content = try reader.readAllAlloc(a, o.max_bytes);
+pub fn loadAllFromReader(a: std.mem.Allocator, reader: *std.Io.Reader, o: ParseOptions) ![]Document {
+    const content = try readAll(a, reader, o.max_bytes);
     defer a.free(content);
 
     return try loadAll(a, content, o);
 }
 
-/// Load all YAML documents from a file.
+/// Load all YAML documents from the file at `path`, which is relative to the
+/// current directory.
+///
+/// Returns `error.InputTooLarge` for a file of more than `max_bytes` bytes, and
+/// the error of the file system when it cannot be read to its end.
 /// The caller owns the returned slice and must call deinit() on each document.
-pub fn loadAllFromFile(a: std.mem.Allocator, path: []const u8, o: ParseOptions) ![]Document {
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
+pub fn loadAllFromFile(a: std.mem.Allocator, io: std.Io, path: []const u8, o: ParseOptions) ![]Document {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
 
-    return try loadAllFromReader(a, file.reader(), o);
+    var reader = file.reader(io, &.{});
+    return loadAllFromReader(a, &reader.interface, o) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse err,
+        else => return err,
+    };
+}
+
+fn readAll(a: std.mem.Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
+    // The limit of allocRemaining is the first size that it refuses.
+    return reader.allocRemaining(a, .limited(max_bytes +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.InputTooLarge,
+        else => |e| return e,
+    };
 }
 
 /// Iterator for streaming events from a parser.
@@ -504,18 +522,23 @@ pub fn streamEvents(a: std.mem.Allocator, input: []const u8, o: ParseOptions) !E
     };
 }
 
-/// Create an event iterator from a reader.
-/// Reads all content into memory first, then provides streaming events.
-pub fn streamEventsFromReader(a: std.mem.Allocator, reader: anytype, o: ParseOptions) !struct {
+/// An event iterator with the text that its events refer to.
+pub const OwnedEventIterator = struct {
     iterator: EventIterator,
     buffer: []u8,
 
-    pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *OwnedEventIterator, allocator: std.mem.Allocator) void {
         self.iterator.deinit();
         allocator.free(self.buffer);
     }
-} {
-    const content = try reader.readAllAlloc(a, o.max_bytes);
+};
+
+/// Create an event iterator from the rest of `reader`.
+///
+/// Reads everything into memory first, then provides streaming events. Returns
+/// the same errors as `loadAllFromReader`.
+pub fn streamEventsFromReader(a: std.mem.Allocator, reader: *std.Io.Reader, o: ParseOptions) !OwnedEventIterator {
+    const content = try readAll(a, reader, o.max_bytes);
     errdefer a.free(content);
 
     return .{

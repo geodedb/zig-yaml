@@ -59,9 +59,9 @@ fn writeValue(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), val: res
             try buffer.appendSlice(allocator, str);
         },
         .big_int => |s| {
-            if (!integer.isDecimal(s)) return error.InvalidInteger;
+            const text = integer.canonical(s) orelse return error.InvalidInteger;
             try buffer.append(allocator, '"');
-            try buffer.appendSlice(allocator, s);
+            try buffer.appendSlice(allocator, text);
             try buffer.append(allocator, '"');
         },
         .float => |f| {

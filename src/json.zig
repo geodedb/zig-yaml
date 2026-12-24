@@ -145,8 +145,7 @@ const JsonWriter = struct {
 
     /// The text could otherwise bring members of its own into the output.
     fn writeBigInt(self: *JsonWriter, text: []const u8) !void {
-        if (!integer.isDecimal(text)) return error.InvalidInteger;
-        try self.writeRaw(text);
+        try self.writeRaw(integer.canonical(text) orelse return error.InvalidInteger);
     }
 
     fn writeFloat(self: *JsonWriter, f: f64) !void {
@@ -159,7 +158,11 @@ const JsonWriter = struct {
         if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         try self.output.append(self.allocator, '"');
         var i: usize = 0;
-        while (i < s.len) : (i += 1) {
+        while (true) : (i += 1) {
+            const end = chars.verbatimEnd(s, i);
+            try self.output.appendSlice(self.allocator, s[i..end]);
+            if (end == s.len) break;
+            i = end;
             const c = s[i];
             switch (c) {
                 '"' => try self.output.appendSlice(self.allocator, "\\\""),

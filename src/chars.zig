@@ -158,6 +158,22 @@ pub const Escape = struct {
     text: [6]u8,
 };
 
+/// The bytes that can stand for themselves in JSON strings and double-quoted
+/// scalars. The others need an escape, or start a character that may need one.
+const is_verbatim = blk: {
+    var table: [256]bool = @splat(true);
+    for (0..0x20) |c| table[c] = false;
+    for ([_]u8{ '"', '\\', 0x7F, 0xC2, 0xE2, 0xEF }) |c| table[c] = false;
+    break :blk table;
+};
+
+/// The end of the run of such bytes that starts at `start`.
+pub fn verbatimEnd(text: []const u8, start: usize) usize {
+    var pos = start;
+    while (pos < text.len and is_verbatim[text[pos]]) pos += 1;
+    return pos;
+}
+
 /// How to write the character at `pos` of valid UTF-8 if it is one of those
 /// outside of ASCII that cannot stand for themselves: control characters, line
 /// separators (line breaks in YAML 1.1 and JavaScript), byte order marks, and

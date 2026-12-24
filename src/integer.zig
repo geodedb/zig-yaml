@@ -118,8 +118,10 @@ pub fn parse(grammar: Grammar, text: []const u8) ?Literal {
     return .{ .negative = text[0] == '-', .base = base, .digits = digits };
 }
 
-/// Whether `text` is a decimal number that JSON and every YAML schema with
-/// integers read as the same integer.
-pub fn isDecimal(text: []const u8) bool {
-    return parse(.json, text) != null;
+/// `text` if it is a decimal number that JSON and every YAML schema with
+/// integers read as the same integer. Zero has no sign: JSON readers take `-0`
+/// for a float.
+pub fn canonical(text: []const u8) ?[]const u8 {
+    if (parse(.json, text) == null) return null;
+    return if (std.mem.eql(u8, text, "-0")) "0" else text;
 }
