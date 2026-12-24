@@ -56,6 +56,10 @@ Structure and errors:
 - A key without `?` is on one line and has at most 1024 characters (ENG-8175).
 - A plain scalar cannot start with `@`, `` ` ``, `%`, `,` or `]` (ENG-8175). Put it
   in quotes.
+- A tag has only the characters of the specification (ASCII letters, digits,
+  `%xx` escapes and ``-#;/?:@&=+$_.~*'()``), a tag handle only letters, digits and
+  `-`, and white space has to follow a tag. Before, `!!int"5"` was an empty value
+  with the tag `int"5"` (ENG-8203).
 - A comment needs white space before its `#`, also after `]`, `}` or a quote
   (ENG-8175).
 - An alias means the last node before it with that anchor. Before, it was the
@@ -77,6 +81,10 @@ Output and API:
 - `toJson`, `toJsonArray`, `dumpAll` and `debugJsonValue` return the new
   `error.InvalidInteger` for a `big_int` whose text is not a decimal number
   (ENG-8176).
+- `dumpAll`, `toJson`, `toJsonArray` and `debugJsonValue` return the new
+  `error.InvalidUtf8` for a string that is not valid UTF-8, and `dumpAll` the new
+  `error.InvalidIndent` for `indent = 0`. Before, they wrote text that could not
+  be read, or that had another structure (ENG-8203).
 - The scanner (`yaml.scanner`) gives a `key` token before every key, also without
   `?`, and the resolved tag as the value of a `tag` token. `ValueIndicatorResult`
   is removed (ENG-8175).
@@ -95,6 +103,15 @@ Output and API:
 
 ### Fixed
 
+- `dumpAll` wrote block collections inside of flow collections with
+  `.collection_style = .flow_simple`, and broke lines inside of keys with
+  `max_line_width`, so that the output could not be read again (ENG-8203).
+- `dumpAll` and `toJson` write U+0080 to U+009F, U+2028, U+2029, U+FEFF, U+FFFE
+  and U+FFFF as escapes. Other readers take some of them for line breaks or
+  refuse them (ENG-8203).
+- `comptimeParse` accepted keys with the same value in two notations (`1` and
+  `0x1`, `~` and `null`) and keys of more than 1024 characters, and took a byte
+  order mark for a part of the first key (ENG-8203).
 - An empty value swallowed the next key (`a:\nb:` gave `{a: "b", null: null}`),
   and an empty block scalar the next line. Quotes, comments, anchors and tags
   before or around a `: ` misled the parser. Mapping keys are now found as the

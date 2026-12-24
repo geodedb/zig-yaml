@@ -191,15 +191,22 @@ defer allocator.free(output);
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `indent` | u8 | 2 | Spaces per indent level |
+| `indent` | u8 | 2 | Spaces per indent level, at least 1 |
 | `doc_start` | bool | true | Include `---` marker |
 | `doc_end` | bool | true | Include `...` marker |
 | `collection_style` | CollectionStyle | .block | block, flow_simple, flow |
 | `quote_style` | QuoteStyle | .minimal | minimal, single, double |
 | `blank_lines_between_keys` | bool | false | Add blank lines |
 
-`dumpAll` returns `error.InvalidInteger` for a `big_int` whose text is not
-`-?(0|[1-9][0-9]*)`. Values from `resolveToValue` always are.
+`dumpAll` returns `error.InvalidIndent` for `indent = 0`, `error.InvalidInteger`
+for a `big_int` whose text is not `-?(0|[1-9][0-9]*)`, and `error.InvalidUtf8`
+for a string that is not valid UTF-8. Values from `resolveToValue` never cause
+the last two.
+
+Block output of deeply nested values is large, because every line repeats the
+indentation: a document of 1 MB with a depth of 190 becomes about 190 MB. Use
+`.collection_style = .flow` for such values, or lower `max_depth` when reading
+untrusted input.
 
 ## Schema Selection
 
@@ -278,7 +285,7 @@ Convert YAML values to JSON.
 ```zig
 const json = try yaml.toJson(allocator, value, .{
     .pretty = true,
-    .indent = 2,
+    .indent = "  ",
 });
 defer allocator.free(json);
 ```
@@ -289,6 +296,7 @@ defer allocator.free(json);
 |-------|-------|
 | `error.InvalidFloat` | NaN or infinity as a value |
 | `error.InvalidInteger` | A `big_int` whose text is not `-?(0\|[1-9][0-9]*)` |
+| `error.InvalidUtf8` | A string that is not valid UTF-8 |
 | `error.UnsupportedKey` | A sequence, mapping, NaN or infinity as a key |
 | `error.DuplicateKey` | Two keys of a mapping with the same text in JSON |
 
