@@ -19,6 +19,7 @@ src/
 ├── json.zig        # JSON conversion
 ├── comptime.zig    # Compile-time parsing
 ├── limits.zig      # Resource limit enforcement
+├── parallel.zig    # Parallel map and reduce on the thread pool
 ├── error.zig       # Error types and codes
 └── debug_json.zig  # Debug output utilities
 ```
@@ -306,5 +307,6 @@ pub const ParseError = struct {
 
 ## Dependencies
 
-- **Zero external dependencies**: Uses only Zig standard library
+- **Few dependencies**: Uses only the Zig standard library, and the thread pool
+  for `yaml.parallel` unless built with `-Dthread-pool=false`
 - **Compile-time support**: No runtime dependencies for comptime parsing

@@ -133,6 +133,6 @@ help:
 	@echo "  release VERSION=x.y.z - Create and push a new release tag"
 	@echo ""
 	@echo "Requirements:"
-	@echo "  - Zig 0.15.1 or compatible"
+	@echo "  - Zig 0.16.0 or compatible"
 	@echo ""
 	@echo "For more information, see README.md"

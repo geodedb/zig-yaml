@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 These change values or errors for existing documents and callers.
 
+Requirements:
+
+- The minimum version of Zig is 0.16.0. The package could not be built with 0.15
+  before either, because its thread pool needs 0.16.0 (ENG-8265).
+
 Types of scalars:
 
 - Quoted (`'...'`, `"..."`), literal (`|`) and folded (`>`) scalars and scalars
@@ -103,6 +108,10 @@ Output and API:
 
 ### Fixed
 
+- With `-Dthread-pool=false`, the tests could not be built, and using
+  `yaml.parallel` failed inside of the package. The tests now run without the
+  thread pool, also in CI, and `yaml.parallel` is a compile error that names the
+  option (ENG-8265).
 - `dumpAll` wrote block collections inside of flow collections with
   `.collection_style = .flow_simple`, and broke lines inside of keys with
   `max_line_width`, so that the output could not be read again (ENG-8203).

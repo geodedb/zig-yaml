@@ -2,7 +2,7 @@
     .name = .yaml,
     .version = "0.1.12",
     .fingerprint = 0xea31a98484bec595,
-    .minimum_zig_version = "0.15.1",
+    .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .thread_pool = .{
             .url = "git+https://gitlab.devnw.com/zig/thread-pool.git?ref=v0.2.12#b748ea2d92f93a5a6d3d06a09ab68d826843dc4c",
