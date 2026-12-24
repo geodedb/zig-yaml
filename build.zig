@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) void {
     // manifest and the public `yaml.version` constant can never drift.
     const build_info = b.addOptions();
     build_info.addOption([]const u8, "version", @import("build.zig.zon").version);
+    build_info.addOption(bool, "thread_pool", enable_tp);
     const build_info_mod = build_info.createModule();
 
     // Get thread_pool dependency if enabled
@@ -180,6 +181,20 @@ pub fn build(b: *std.Build) void {
 
     const run_work_bound_tests = b.addRunArtifact(work_bound_tests);
 
+    // Parallel tests (tests/parallel_test.zig). Without the thread pool, they
+    // have to be refused with this error.
+    const parallel_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/parallel_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    parallel_tests.root_module.addImport("yaml", yaml_mod);
+    if (!enable_tp) {
+        parallel_tests.expect_errors = .{ .contains = "yaml.parallel needs the thread pool; build yaml without -Dthread-pool=false" };
+    }
+
     // Test step runs all tests
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -193,6 +208,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_typed_scalar_tests.step);
     test_step.dependOn(&run_writer_tests.step);
     test_step.dependOn(&run_comptime_tests.step);
+    test_step.dependOn(if (enable_tp) &b.addRunArtifact(parallel_tests).step else &parallel_tests.step);
 
     // Separate step for just unit tests
     const unit_test_step = b.step("test-unit", "Run unit tests");
