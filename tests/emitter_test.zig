@@ -453,7 +453,8 @@ test "emitter: anchor value is emitted" {
 
     // Anchor content should be emitted (but without the anchor marker in output)
     try std.testing.expect(std.mem.indexOf(u8, result, "x:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result, "y:") != null);
+    // "y" is quoted: a YAML 1.1 reader takes a plain `y` for a boolean (ENG-8166).
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"y\":") != null);
 }
 
 // Note: Alias expansion has a known issue with freeValue after resolution

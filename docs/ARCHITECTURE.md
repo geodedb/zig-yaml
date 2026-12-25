@@ -8,14 +8,18 @@ This document describes the architecture of the yaml library.
 src/
 ├── yaml.zig        # Main entry point and unified public API
 ├── scanner.zig     # Lexical tokenization (O(n) streaming)
+├── scan_scalar.zig # Plain, quoted and block scalars of the scanner
+├── chars.zig       # Character classes and escapes
 ├── parser.zig      # Event-based parser (push-down automaton)
 ├── composer.zig    # Document graph construction
 ├── resolver.zig    # Schema-based value resolution
+├── integer.zig     # Integer notations and their decimal text
 ├── emitter.zig     # Canonical YAML output
 ├── validate.zig    # Schema validation
 ├── json.zig        # JSON conversion
 ├── comptime.zig    # Compile-time parsing
 ├── limits.zig      # Resource limit enforcement
+├── parallel.zig    # Parallel map and reduce on the thread pool
 ├── error.zig       # Error types and codes
 └── debug_json.zig  # Debug output utilities
 ```
@@ -94,6 +98,12 @@ Key features:
 
 - **Single-pass processing**: O(n) complexity with no backtracking
 - **Indent tracking**: Maintains a stack for block structure indentation
+- **Simple keys**: The token of a node that may be a mapping key is held back
+  until the node ends. A `:` after it, on the same line and within 1024
+  characters, makes the node a key, and a `KEY` token (and `BLOCK-MAP-START` for
+  the first key of a mapping) goes out in front of it. There is no search
+  for a colon and a space, so text in quotes, comments and nested collections cannot be mistaken
+  for a key
 - **Scalar handling**: Processes all five scalar styles:
   - Plain (unquoted)
   - Single-quoted (`'...'`)
@@ -106,7 +116,7 @@ Token types:
 
 ```text
 STREAM-START/END, DOC-START/END (---/...)
-KEY (?), VALUE (:), BLOCK-ENTRY (-)
+KEY (? or found by VALUE), VALUE (:), BLOCK-ENTRY (-)
 FLOW-SEQ-START/END ([]), FLOW-MAP-START/END ({})
 ANCHOR (&), ALIAS (*), TAG (!), DIRECTIVE (%)
 SCALAR (with style indicator)
@@ -161,7 +171,9 @@ pub const Document = struct {
     arena: ArenaAllocator,
     root: NodeId,
     nodes: ArrayList(Node),
-    anchors: StringHashMap(NodeId),
+    anchors: StringHashMap(NodeId),       // last node of each name
+    aliases: AutoHashMap(NodeId, ?NodeId), // what each alias node means
+    schema: Schema,
 };
 ```
 
@@ -219,6 +231,11 @@ Enforced limits:
 | `max_nodes` | 1M | Node count |
 | `max_aliases` | 5000 | Alias count |
 | `max_scalar_bytes` | 1 MB | Scalar size |
+| `hard_max_depth` | 1024 | Nesting depth, whatever `max_depth` says (native stack) |
+| `maxExpansionBytes()` | 8 MB | Bytes added by aliases and by `%TAG` prefixes: the larger of `max_bytes` and `max_scalar_bytes` |
+
+The number of events is bounded by the input size: every document but the first
+starts with a marker, and a token that no node consumes is an error.
 
 ## Memory Management
 
@@ -233,7 +250,7 @@ Enforced limits:
 
 ```zig
 // Documents
-var docs = try yaml.loadAll(allocator, input, .{});
+const docs = try yaml.loadAll(allocator, input, .{});
 defer {
     for (docs) |*d| d.deinit();
     allocator.free(docs);
@@ -290,5 +307,6 @@ pub const ParseError = struct {
 
 ## Dependencies
 
-- **Zero external dependencies**: Uses only Zig standard library
+- **Few dependencies**: Uses only the Zig standard library, and the thread pool
+  for `yaml.parallel` unless built with `-Dthread-pool=false`
 - **Compile-time support**: No runtime dependencies for comptime parsing

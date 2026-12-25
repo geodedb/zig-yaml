@@ -10,8 +10,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     // YAML with values that resolve differently under different schemas
@@ -57,7 +57,7 @@ pub fn main() !void {
     for (schemas) |schema_info| {
         std.debug.print("=== {s} Schema ===\n", .{schema_info.name});
 
-        var docs = try yaml.loadAll(allocator, input, .{ .schema = schema_info.s });
+        const docs = try yaml.loadAll(allocator, input, .{ .schema = schema_info.s });
         defer {
             for (docs) |*d| d.deinit();
             allocator.free(docs);
@@ -67,7 +67,7 @@ pub fn main() !void {
             const value = try yaml.resolveToValue(allocator, doc, .{ .schema = schema_info.s });
             defer yaml.freeValue(allocator, &value);
 
-            try printResolvedMap(value);
+            printResolvedMap(value);
         }
 
         std.debug.print("\n", .{});
@@ -78,47 +78,41 @@ pub fn main() !void {
     try demonstrateDifferences(allocator);
 }
 
-fn printResolvedMap(value: yaml.Value) !void {
-    const writer = std.io.getStdErr().writer();
-
+fn printResolvedMap(value: yaml.Value) void {
     switch (value) {
         .map => |items| {
             for (items) |kv| {
                 switch (kv.k) {
                     .str => |key| {
-                        try writer.print("  {s}: ", .{key});
-                        try printValueType(kv.v);
-                        try writer.print("\n", .{});
+                        std.debug.print("  {s}: ", .{key});
+                        printValueType(kv.v);
+                        std.debug.print("\n", .{});
                     },
                     else => {},
                 }
             }
         },
-        else => try writer.print("  Not a mapping\n", .{}),
+        else => std.debug.print("  Not a mapping\n", .{}),
     }
 }
 
-fn printValueType(value: yaml.Value) !void {
-    const writer = std.io.getStdErr().writer();
-
+fn printValueType(value: yaml.Value) void {
     switch (value) {
-        .null => try writer.print("null", .{}),
-        .bool => |b| try writer.print("bool({s})", .{if (b) "true" else "false"}),
-        .int => |i| try writer.print("int({d})", .{i}),
-        .big_int => |s| try writer.print("big_int({s})", .{s}),
-        .float => |f| try writer.print("float({d})", .{f}),
-        .inf_pos => try writer.print("float(+inf)", .{}),
-        .inf_neg => try writer.print("float(-inf)", .{}),
-        .nan => try writer.print("float(nan)", .{}),
-        .str => |s| try writer.print("str(\"{s}\")", .{s}),
-        .seq => |items| try writer.print("seq[{d}]", .{items.len}),
-        .map => |items| try writer.print("map{{{d}}}", .{items.len}),
+        .null => std.debug.print("null", .{}),
+        .bool => |b| std.debug.print("bool({s})", .{if (b) "true" else "false"}),
+        .int => |i| std.debug.print("int({d})", .{i}),
+        .big_int => |s| std.debug.print("big_int({s})", .{s}),
+        .float => |f| std.debug.print("float({d})", .{f}),
+        .inf_pos => std.debug.print("float(+inf)", .{}),
+        .inf_neg => std.debug.print("float(-inf)", .{}),
+        .nan => std.debug.print("float(nan)", .{}),
+        .str => |s| std.debug.print("str(\"{s}\")", .{s}),
+        .seq => |items| std.debug.print("seq[{d}]", .{items.len}),
+        .map => |items| std.debug.print("map{{{d}}}", .{items.len}),
     }
 }
 
 fn demonstrateDifferences(allocator: std.mem.Allocator) !void {
-    const writer = std.io.getStdErr().writer();
-
     const test_cases = [_]struct { input: []const u8, desc: []const u8 }{
         .{ .input = "yes", .desc = "yes" },
         .{ .input = "no", .desc = "no" },
@@ -134,14 +128,14 @@ fn demonstrateDifferences(allocator: std.mem.Allocator) !void {
     };
 
     // Header
-    try writer.print("Value          | Core           | YAML 1.1\n", .{});
-    try writer.print("---------------|----------------|----------------\n", .{});
+    std.debug.print("Value          | Core           | YAML 1.1\n", .{});
+    std.debug.print("---------------|----------------|----------------\n", .{});
 
     for (test_cases) |tc| {
-        try writer.print("{s: <14} |", .{tc.desc});
+        std.debug.print("{s: <14} |", .{tc.desc});
 
         for (schemas) |schema_info| {
-            var docs = try yaml.loadAll(allocator, tc.input, .{ .schema = schema_info.s });
+            const docs = try yaml.loadAll(allocator, tc.input, .{ .schema = schema_info.s });
             defer {
                 for (docs) |*d| d.deinit();
                 allocator.free(docs);
@@ -153,10 +147,10 @@ fn demonstrateDifferences(allocator: std.mem.Allocator) !void {
 
                 var buf: [32]u8 = undefined;
                 const type_str = try formatValueType(&buf, value);
-                try writer.print(" {s: <14} |", .{type_str});
+                std.debug.print(" {s: <14} |", .{type_str});
             }
         }
-        try writer.print("\n", .{});
+        std.debug.print("\n", .{});
     }
 }
 

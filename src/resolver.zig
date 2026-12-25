@@ -8,6 +8,8 @@ const std = @import("std");
 const composer = @import("composer.zig");
 const parser = @import("parser.zig");
 const limits = @import("limits.zig");
+const integer = @import("integer.zig");
+const float_text = @import("float_text.zig");
 
 pub const Schema = parser.Schema;
 
@@ -17,6 +19,7 @@ pub const Value = union(enum) {
     null,
     bool: bool,
     int: i64,
+    /// An integer that does not fit an i64, as `-?[1-9][0-9]*`
     big_int: []const u8,
     float: f64,
     inf_pos,
@@ -32,6 +35,12 @@ pub const ResolveError = error{
     AliasCycle,
     MaxDepthExceeded,
     MaxNodesExceeded,
+    MaxExpansionExceeded,
+    /// The text of a scalar does not match its explicit tag (`!!int x`)
+    InvalidTaggedScalar,
+    /// An integer in another base than 10 with more than
+    /// `integer.max_converted_digits` digits
+    IntegerTooLong,
     OutOfMemory,
 };
 
@@ -40,6 +49,46 @@ pub fn resolveToValue(allocator: std.mem.Allocator, doc: *const composer.Documen
     defer resolver.deinit();
     return try resolver.resolve(doc.root);
 }
+
+/// The value of a scalar that is not a string. Does not own memory.
+pub const Typed = union(enum) {
+    null,
+    bool: bool,
+    int: i64,
+    /// Does not fit an i64
+    big_int: integer.Literal,
+    float: f64,
+    inf_pos,
+    inf_neg,
+    nan,
+
+    fn fromInteger(literal: integer.Literal) Typed {
+        return if (literal.toI64()) |v| .{ .int = v } else .{ .big_int = literal };
+    }
+
+    fn toValue(self: Typed, allocator: std.mem.Allocator) error{ OutOfMemory, IntegerTooLong }!Value {
+        return switch (self) {
+            .big_int => |literal| .{ .big_int = try literal.toDecimal(allocator) },
+            inline else => |payload, tag| @unionInit(Value, @tagName(tag), payload),
+        };
+    }
+
+    /// A text that is the same for the same value only, whatever its notation.
+    fn canonicalText(self: Typed, allocator: std.mem.Allocator) error{ OutOfMemory, IntegerTooLong }![]const u8 {
+        var buf: [float_text.max_len]u8 = undefined;
+        return switch (self) {
+            .null => "null",
+            .bool => |b| if (b) "true" else "false",
+            .int => |i| std.fmt.allocPrint(allocator, "{d}", .{i}),
+            .big_int => |literal| literal.toDecimal(allocator),
+            // The prefix keeps 1.0 apart from 1.
+            .float => |f| std.fmt.allocPrint(allocator, "f{s}", .{float_text.format(&buf, f)}),
+            .inf_pos => ".inf",
+            .inf_neg => "-.inf",
+            .nan => ".nan",
+        };
+    }
+};
 
 /// Recursively free all allocations inside a Value
 pub fn freeValue(allocator: std.mem.Allocator, value: *const Value) void {
@@ -76,6 +125,9 @@ const Resolver = struct {
     nodes_produced: u32,
     max_depth: u16,
     depth: u16,
+    limit_checker: limits.LimitChecker,
+    /// Number of aliases being expanded around the current node.
+    alias_depth: u32,
 
     fn init(allocator: std.mem.Allocator, doc: *const composer.Document, opts: parser.ParseOptions) Resolver {
         return .{
@@ -87,6 +139,8 @@ const Resolver = struct {
             .nodes_produced = 0,
             .max_depth = limits.effectiveMaxDepth(opts.max_depth),
             .depth = 0,
+            .limit_checker = limits.LimitChecker.initFromParseOptions(opts),
+            .alias_depth = 0,
         };
     }
 
@@ -124,246 +178,43 @@ const Resolver = struct {
         switch (n.*) {
             .s => |s| {
                 try self.countNode();
-                return try self.resolveScalar(s.meta.tag, s.v);
+                // Text outside of aliases is bounded by the input already.
+                if (self.alias_depth > 0) try self.limit_checker.addExpansion(s.v.len);
+                return try self.resolveScalar(s.meta.tag, s.style, s.v);
             },
             .q => |q| return try self.resolveSeq(q),
             .m => |m| return try self.resolveMap(m),
-            .a => |alias_name| {
+            .a => {
                 // An alias produces an independent copy of its target subtree
                 // (no shared pointers), so the resulting Value tree is a true
                 // tree that freeValue can own and release exactly once.
-                const target_id = self.doc.resolveAnchor(alias_name) orelse return error.UndefinedAnchor;
+                const target_id = self.doc.aliasTarget(node_id) orelse return error.UndefinedAnchor;
+                self.alias_depth += 1;
+                defer self.alias_depth -= 1;
                 return try self.resolve(target_id);
             },
         }
     }
 
-    fn resolveScalar(self: *Resolver, tag: []const u8, value: []const u8) ResolveError!Value {
+    fn resolveScalar(self: *Resolver, tag: []const u8, style: composer.ScalarStyle, value: []const u8) ResolveError!Value {
         // Explicit tags override schema resolution
         if (!isNonSpecificTag(tag)) {
             return try self.resolveExplicitTag(tag, value);
         }
 
-        // Schema-based resolution for non-specific tags
-        return switch (self.schema) {
-            .failsafe => Value{ .str = try self.allocator.dupe(u8, value) },
-            .json => try self.resolveJsonSchema(value),
-            .core => try self.resolveCoreSchema(value),
-            .yaml11 => try self.resolveYaml11Schema(value),
-        };
-    }
-
-    fn isNonSpecificTag(tag: []const u8) bool {
-        return std.mem.eql(u8, tag, "!") or std.mem.eql(u8, tag, "?");
+        if (!isStringByStyle(tag, style)) {
+            if (resolvePlain(self.schema, value)) |typed| return typed.toValue(self.allocator);
+        }
+        return Value{ .str = try self.allocator.dupe(u8, value) };
     }
 
     fn resolveExplicitTag(self: *Resolver, tag: []const u8, value: []const u8) ResolveError!Value {
-        const full_tag = normalizeTag(tag);
-
-        if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:null")) {
-            return Value.null;
+        if (isTypedTag(tag)) {
+            const typed = resolveTagged(self.schema, tag, value) orelse return error.InvalidTaggedScalar;
+            return typed.toValue(self.allocator);
         }
-        if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:bool")) {
-            return Value{ .bool = parseBool(value) orelse false };
-        }
-        if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:int")) {
-            if (parseInt(value)) |v| return Value{ .int = v };
-            return Value{ .big_int = try self.allocator.dupe(u8, value) };
-        }
-        if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:float")) {
-            return try self.parseFloat(value);
-        }
-        if (std.mem.eql(u8, full_tag, "tag:yaml.org,2002:str")) {
-            return Value{ .str = try self.allocator.dupe(u8, value) };
-        }
-
-        // Unknown tag - treat as string
+        // `!!str`, or an unknown tag, which is treated as a string
         return Value{ .str = try self.allocator.dupe(u8, value) };
-    }
-
-    fn normalizeTag(tag: []const u8) []const u8 {
-        // Already full URI
-        if (std.mem.startsWith(u8, tag, "tag:yaml.org,2002:")) {
-            return tag;
-        }
-        // No normalization needed for non-standard tags
-        return tag;
-    }
-
-    fn resolveJsonSchema(self: *Resolver, value: []const u8) ResolveError!Value {
-        // JSON schema: only JSON-legal tokens resolve. null, true, false;
-        // decimal integers (no 0x/0o, no leading zero); JSON-number floats.
-        // Everything else (hex/octal ints, hex floats, inf/nan, yes/no) stays
-        // a string.
-        if (std.mem.eql(u8, value, "null")) {
-            return Value.null;
-        }
-        if (std.mem.eql(u8, value, "true")) {
-            return Value{ .bool = true };
-        }
-        if (std.mem.eql(u8, value, "false")) {
-            return Value{ .bool = false };
-        }
-        if (parseIntJson(value)) |r| {
-            return switch (r) {
-                .int => |v| Value{ .int = v },
-                .big => Value{ .big_int = try self.allocator.dupe(u8, value) },
-            };
-        }
-        if (parseJsonFloat(value)) |v| {
-            return Value{ .float = v };
-        }
-        return Value{ .str = try self.allocator.dupe(u8, value) };
-    }
-
-    fn resolveCoreSchema(self: *Resolver, value: []const u8) ResolveError!Value {
-        // Null variants
-        if (value.len == 0 or
-            std.mem.eql(u8, value, "null") or
-            std.mem.eql(u8, value, "Null") or
-            std.mem.eql(u8, value, "NULL") or
-            std.mem.eql(u8, value, "~"))
-        {
-            return Value.null;
-        }
-
-        // Boolean variants
-        if (parseBool(value)) |b| {
-            return Value{ .bool = b };
-        }
-
-        // Integer: core grammar is [-+]?[0-9]+ (no leading zero), 0o[0-7]+,
-        // 0x[0-9a-fA-F]+. A leading-zero decimal like 0755 is NOT a core
-        // integer and falls through to string. Values that match the grammar
-        // but exceed i64 are preserved as big_int.
-        if (parseIntCore(value)) |r| {
-            return switch (r) {
-                .int => |v| Value{ .int = v },
-                .big => Value{ .big_int = try self.allocator.dupe(u8, value) },
-            };
-        }
-
-        // Float (including .inf, .nan)
-        const float_result = try self.parseFloat(value);
-        switch (float_result) {
-            .inf_pos, .inf_neg, .nan => return float_result,
-            .float => return float_result,
-            else => {},
-        }
-
-        // String fallback
-        return Value{ .str = try self.allocator.dupe(u8, value) };
-    }
-
-    /// YAML 1.1 schema resolution
-    /// Supports additional boolean literals (yes/no, on/off), 0-prefix octal,
-    /// binary numbers, and sexagesimal notation.
-    fn resolveYaml11Schema(self: *Resolver, value: []const u8) ResolveError!Value {
-        // Null variants (same as core)
-        if (value.len == 0 or
-            std.mem.eql(u8, value, "null") or
-            std.mem.eql(u8, value, "Null") or
-            std.mem.eql(u8, value, "NULL") or
-            std.mem.eql(u8, value, "~"))
-        {
-            return Value.null;
-        }
-
-        // YAML 1.1 boolean variants (case-insensitive)
-        if (parseBool11(value)) |b| {
-            return Value{ .bool = b };
-        }
-
-        // Integer (decimal, octal with 0 prefix, hex, binary, sexagesimal)
-        if (parseInt11(value)) |v| {
-            return Value{ .int = v };
-        }
-
-        // Float (including .inf, .nan, sexagesimal floats)
-        const float_result = try self.parseFloat11(value);
-        switch (float_result) {
-            .inf_pos, .inf_neg, .nan => return float_result,
-            .float => return float_result,
-            else => {},
-        }
-
-        // String fallback
-        return Value{ .str = try self.allocator.dupe(u8, value) };
-    }
-
-    fn parseFloat11(self: *Resolver, value: []const u8) ResolveError!Value {
-        _ = self;
-        // Check for infinity
-        if (std.mem.eql(u8, value, ".inf") or
-            std.mem.eql(u8, value, ".Inf") or
-            std.mem.eql(u8, value, ".INF") or
-            std.mem.eql(u8, value, "+.inf") or
-            std.mem.eql(u8, value, "+.Inf") or
-            std.mem.eql(u8, value, "+.INF"))
-        {
-            return Value.inf_pos;
-        }
-        if (std.mem.eql(u8, value, "-.inf") or
-            std.mem.eql(u8, value, "-.Inf") or
-            std.mem.eql(u8, value, "-.INF"))
-        {
-            return Value.inf_neg;
-        }
-        // Check for NaN
-        if (std.mem.eql(u8, value, ".nan") or
-            std.mem.eql(u8, value, ".NaN") or
-            std.mem.eql(u8, value, ".NAN"))
-        {
-            return Value.nan;
-        }
-
-        // Standard float
-        if (parseStdFloat(value)) |v| {
-            return Value{ .float = v };
-        }
-
-        // Sexagesimal float (e.g., 1:30:00.5)
-        if (parseSexagesimalFloat(value)) |v| {
-            return Value{ .float = v };
-        }
-
-        // Not a float
-        return Value{ .str = "" };
-    }
-
-    fn parseFloat(self: *Resolver, value: []const u8) ResolveError!Value {
-        _ = self;
-        // Check for infinity
-        if (std.mem.eql(u8, value, ".inf") or
-            std.mem.eql(u8, value, ".Inf") or
-            std.mem.eql(u8, value, ".INF") or
-            std.mem.eql(u8, value, "+.inf") or
-            std.mem.eql(u8, value, "+.Inf") or
-            std.mem.eql(u8, value, "+.INF"))
-        {
-            return Value.inf_pos;
-        }
-        if (std.mem.eql(u8, value, "-.inf") or
-            std.mem.eql(u8, value, "-.Inf") or
-            std.mem.eql(u8, value, "-.INF"))
-        {
-            return Value.inf_neg;
-        }
-        // Check for NaN
-        if (std.mem.eql(u8, value, ".nan") or
-            std.mem.eql(u8, value, ".NaN") or
-            std.mem.eql(u8, value, ".NAN"))
-        {
-            return Value.nan;
-        }
-
-        // Standard float
-        if (parseStdFloat(value)) |v| {
-            return Value{ .float = v };
-        }
-
-        // Not a float
-        return Value{ .str = "" };
     }
 
     fn resolveSeq(self: *Resolver, q: anytype) ResolveError!Value {
@@ -422,7 +273,200 @@ const Resolver = struct {
     }
 };
 
-fn parseBool(value: []const u8) ?bool {
+/// Whether `tag` leaves the type of a node open ("!" or "?").
+pub fn isNonSpecificTag(tag: []const u8) bool {
+    return std.mem.eql(u8, tag, "!") or std.mem.eql(u8, tag, "?");
+}
+
+/// Whether a scalar without a specific tag is a string whatever its text.
+///
+/// YAML 1.2.2, 3.3.2: a non-plain scalar (quoted, literal, folded) has the
+/// non-specific tag "!", and "!" resolves to a string. Only a plain scalar
+/// without "!" is resolved by the schema.
+pub fn isStringByStyle(tag: []const u8, style: composer.ScalarStyle) bool {
+    return style != .plain or std.mem.eql(u8, tag, "!");
+}
+
+/// Resolve the text of a plain, untagged scalar under `schema`. Returns null
+/// when it is a string. Does not allocate: a `.big_int` borrows `value`.
+pub fn resolvePlain(schema: Schema, value: []const u8) ?Typed {
+    return switch (schema) {
+        .failsafe => null,
+        .json => resolveJsonSchema(value),
+        .core => resolveCoreSchema(value),
+        .yaml11 => resolveYaml11Schema(value),
+    };
+}
+
+const null_tag = "tag:yaml.org,2002:null";
+const bool_tag = "tag:yaml.org,2002:bool";
+const int_tag = "tag:yaml.org,2002:int";
+const float_tag = "tag:yaml.org,2002:float";
+
+/// Whether scalars with this tag have another type than string.
+fn isTypedTag(tag: []const u8) bool {
+    for ([_][]const u8{ null_tag, bool_tag, int_tag, float_tag }) |typed| {
+        if (std.mem.eql(u8, tag, typed)) return true;
+    }
+    return false;
+}
+
+/// Resolve the text of a scalar with a typed tag, whatever its style. Returns
+/// null when the text is no value of that type.
+fn resolveTagged(schema: Schema, tag: []const u8, value: []const u8) ?Typed {
+    if (std.mem.eql(u8, tag, null_tag)) {
+        // An empty node has no text to compare.
+        const is_null = value.len == 0 or switch (schema) {
+            .json => std.mem.eql(u8, value, "null"),
+            .failsafe, .core, .yaml11 => isNull(value),
+        };
+        return if (is_null) .null else null;
+    }
+    if (std.mem.eql(u8, tag, bool_tag)) {
+        const b = switch (schema) {
+            .json => parseBoolJson(value),
+            .yaml11 => parseBool11(value),
+            // The failsafe schema has no booleans of its own.
+            .failsafe, .core => parseBool(value),
+        };
+        return .{ .bool = b orelse return null };
+    }
+    if (std.mem.eql(u8, tag, int_tag)) {
+        if (schema == .yaml11) return parseInt11(value);
+        return .fromInteger(integer.parse(.tagged, value) orelse return null);
+    }
+    const float = if (schema == .yaml11) parseFloat11(value) else parseFloat(value);
+    return float orelse parseIntegralFloat(value);
+}
+
+/// What makes two scalar keys the same key: whether they are strings, and
+/// their text without differences of notation (`0x1` and `1`).
+pub const KeyIdentity = struct { is_string: bool, text: []const u8 };
+
+/// The identity of a key with this tag, style and text. The text is `value`,
+/// static or allocated with `arena`.
+pub fn keyIdentity(arena: std.mem.Allocator, schema: Schema, tag: []const u8, style: composer.ScalarStyle, value: []const u8) error{OutOfMemory}!KeyIdentity {
+    const typed = if (!isNonSpecificTag(tag)) tagged: {
+        if (!isTypedTag(tag)) return .{ .is_string = true, .text = value };
+        break :tagged resolveTagged(schema, tag, value);
+    } else plain: {
+        if (isStringByStyle(tag, style)) return .{ .is_string = true, .text = value };
+        break :plain resolvePlain(schema, value) orelse return .{ .is_string = true, .text = value };
+    };
+    // Resolving the document reports what has no value here.
+    const text = if (typed) |t| t.canonicalText(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.IntegerTooLong => value,
+    } else value;
+    return .{ .is_string = false, .text = text };
+}
+
+pub fn isNull(value: []const u8) bool {
+    for ([_][]const u8{ "", "~", "null", "Null", "NULL" }) |text| {
+        if (std.mem.eql(u8, value, text)) return true;
+    }
+    return false;
+}
+
+fn resolveJsonSchema(value: []const u8) ?Typed {
+    // JSON schema: only JSON-legal tokens resolve. null, true, false;
+    // decimal integers (no 0x/0o, no leading zero); JSON-number floats.
+    // Everything else (hex/octal ints, hex floats, inf/nan, yes/no) stays
+    // a string.
+    if (std.mem.eql(u8, value, "null")) {
+        return .null;
+    }
+    if (parseBoolJson(value)) |b| return Typed{ .bool = b };
+    if (integer.parse(.json, value)) |literal| return .fromInteger(literal);
+    if (parseJsonFloat(value)) |v| {
+        return Typed{ .float = v };
+    }
+    return null;
+}
+
+fn resolveCoreSchema(value: []const u8) ?Typed {
+    if (isNull(value)) return .null;
+
+    // Boolean variants
+    if (parseBool(value)) |b| {
+        return Typed{ .bool = b };
+    }
+
+    // Integer: core grammar is [-+]?[0-9]+ (no leading zero), 0o[0-7]+,
+    // 0x[0-9a-fA-F]+. A leading-zero decimal like 0755 is NOT a core
+    // integer and falls through to string. Values that match the grammar
+    // but exceed i64 are preserved as big_int.
+    if (integer.parse(.core, value)) |literal| return .fromInteger(literal);
+
+    // Float (including .inf, .nan)
+    if (parseFloat(value)) |v| return v;
+
+    return null; // string
+}
+
+/// YAML 1.1 schema resolution
+/// Supports additional boolean literals (yes/no, on/off), 0-prefix octal,
+/// binary numbers, and sexagesimal notation.
+fn resolveYaml11Schema(value: []const u8) ?Typed {
+    if (isNull(value)) return .null;
+
+    // YAML 1.1 boolean variants (case-insensitive)
+    if (parseBool11(value)) |b| {
+        return Typed{ .bool = b };
+    }
+
+    // Integer (decimal, octal with 0 prefix, hex, binary, sexagesimal)
+    if (parseInt11(value)) |v| return v;
+
+    // Float (including .inf, .nan, sexagesimal floats)
+    if (parseFloat11(value)) |v| return v;
+
+    return null; // string
+}
+
+fn parseSpecialFloat(value: []const u8) ?Typed {
+    // Check for infinity
+    if (std.mem.eql(u8, value, ".inf") or
+        std.mem.eql(u8, value, ".Inf") or
+        std.mem.eql(u8, value, ".INF") or
+        std.mem.eql(u8, value, "+.inf") or
+        std.mem.eql(u8, value, "+.Inf") or
+        std.mem.eql(u8, value, "+.INF"))
+    {
+        return .inf_pos;
+    }
+    if (std.mem.eql(u8, value, "-.inf") or
+        std.mem.eql(u8, value, "-.Inf") or
+        std.mem.eql(u8, value, "-.INF"))
+    {
+        return .inf_neg;
+    }
+    // Check for NaN
+    if (std.mem.eql(u8, value, ".nan") or
+        std.mem.eql(u8, value, ".NaN") or
+        std.mem.eql(u8, value, ".NAN"))
+    {
+        return .nan;
+    }
+    return null;
+}
+
+fn parseFloat11(value: []const u8) ?Typed {
+    if (parseSpecialFloat(value)) |v| return v;
+    // Sexagesimal float (e.g., 1:30:00.5)
+    return .{ .float = parseStdFloat(value) orelse parseSexagesimalFloat(value) orelse return null };
+}
+
+/// The floats of the core schema.
+fn parseFloat(value: []const u8) ?Typed {
+    // Allowed in YAML 1.1 only, but std.fmt.parseFloat reads it.
+    if (std.mem.indexOfScalar(u8, value, '_') != null) return null;
+    if (parseSpecialFloat(value)) |v| return v;
+    return .{ .float = parseStdFloat(value) orelse return null };
+}
+
+/// The booleans of the core schema.
+pub fn parseBool(value: []const u8) ?bool {
     if (std.mem.eql(u8, value, "true") or
         std.mem.eql(u8, value, "True") or
         std.mem.eql(u8, value, "TRUE"))
@@ -438,41 +482,28 @@ fn parseBool(value: []const u8) ?bool {
     return null;
 }
 
-/// Lenient integer parse used ONLY by the explicit `!!int` tag path, where the
-/// user has explicitly asserted the integer type. It accepts forms the strict
-/// `parseIntCore` (used for schema resolution) deliberately rejects, e.g. a
-/// leading-zero decimal. Do not conflate the two: schema resolution must stay
-/// strict (see GAP-0007), while `!!int` honors the user's assertion.
-fn parseInt(value: []const u8) ?i64 {
-    if (value.len == 0) return null;
+fn parseBoolJson(value: []const u8) ?bool {
+    if (std.mem.eql(u8, value, "true")) return true;
+    if (std.mem.eql(u8, value, "false")) return false;
+    return null;
+}
 
-    var s = value;
-    var negative = false;
+const Signed = struct { negative: bool, digits: []const u8 };
 
-    if (s[0] == '+') {
-        s = s[1..];
-    } else if (s[0] == '-') {
-        negative = true;
-        s = s[1..];
-    }
+/// Split off the optional sign of a number. Returns null when nothing or a
+/// second sign follows: `--1` is not a number.
+fn splitSign(value: []const u8) ?Signed {
+    const has_sign = value.len > 0 and (value[0] == '+' or value[0] == '-');
+    const digits = if (has_sign) value[1..] else value;
+    if (digits.len == 0 or digits[0] == '+' or digits[0] == '-') return null;
+    return .{ .negative = has_sign and value[0] == '-', .digits = digits };
+}
 
-    if (s.len == 0) return null;
-
-    // Octal: 0o...
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'o' or s[1] == 'O')) {
-        const v = std.fmt.parseInt(i64, s[2..], 8) catch return null;
-        return if (negative) -v else v;
-    }
-
-    // Hex: 0x...
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
-        const v = std.fmt.parseInt(i64, s[2..], 16) catch return null;
-        return if (negative) -v else v;
-    }
-
-    // Decimal
-    const v = std.fmt.parseInt(i64, s, 10) catch return null;
-    return if (negative) -v else v;
+/// Decimal digits with an optional sign, which `!!float` makes a float.
+fn parseIntegralFloat(value: []const u8) ?Typed {
+    const signed = splitSign(value) orelse return null;
+    for (signed.digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return Typed{ .float = std.fmt.parseFloat(f64, value) catch return null };
 }
 
 fn parseStdFloat(value: []const u8) ?f64 {
@@ -489,66 +520,6 @@ fn parseStdFloat(value: []const u8) ?f64 {
     if (!has_dot and !has_exp) return null;
 
     return std.fmt.parseFloat(f64, value) catch null;
-}
-
-/// Classification of an integer scalar: fits i64, or matches the integer
-/// grammar but overflows i64 (preserved as big_int by the caller).
-const IntResult = union(enum) { int: i64, big };
-
-fn applySign(neg: bool, parsed: std.fmt.ParseIntError!i64) ?IntResult {
-    if (parsed) |v| {
-        return IntResult{ .int = if (neg) -v else v };
-    } else |err| return switch (err) {
-        error.Overflow => IntResult.big,
-        error.InvalidCharacter => null,
-    };
-}
-
-/// Parse a YAML 1.2 core-schema integer: [-+]?[0-9]+ (no leading zero except
-/// the single digit "0"), 0o[0-7]+, or 0x[0-9a-fA-F]+. Returns null when the
-/// string is not an integer at all (so the caller tries float/string), or
-/// `.big` when the grammar matches but the magnitude exceeds i64.
-fn parseIntCore(value: []const u8) ?IntResult {
-    if (value.len == 0) return null;
-    var s = value;
-    var neg = false;
-    if (s[0] == '+') {
-        s = s[1..];
-    } else if (s[0] == '-') {
-        neg = true;
-        s = s[1..];
-    }
-    if (s.len == 0) return null;
-
-    // 0x hex
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
-        for (s[2..]) |c| if (!std.ascii.isHex(c)) return null;
-        return applySign(neg, std.fmt.parseInt(i64, s[2..], 16));
-    }
-    // 0o octal
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'o' or s[1] == 'O')) {
-        for (s[2..]) |c| if (c < '0' or c > '7') return null;
-        return applySign(neg, std.fmt.parseInt(i64, s[2..], 8));
-    }
-    // Decimal: reject a leading zero (e.g. 0755) — not a core integer.
-    if (s.len > 1 and s[0] == '0') return null;
-    for (s) |c| if (!std.ascii.isDigit(c)) return null;
-    // Parse the full signed value (not the stripped magnitude) so i64::MIN is
-    // representable as .int — its magnitude alone overflows i64.
-    return applySign(false, std.fmt.parseInt(i64, value, 10));
-}
-
-/// Parse a JSON-schema integer: decimal only, optional leading `-` (no `+`),
-/// no leading zero except "0". Returns `.big` on i64 overflow, null otherwise.
-fn parseIntJson(value: []const u8) ?IntResult {
-    if (value.len == 0) return null;
-    var s = value;
-    if (s[0] == '-') s = s[1..]; // strip sign for validation; JSON has no leading '+'
-    if (s.len == 0) return null;
-    if (s.len > 1 and s[0] == '0') return null;
-    for (s) |c| if (!std.ascii.isDigit(c)) return null;
-    // Parse the full signed value so i64::MIN is representable as .int.
-    return applySign(false, std.fmt.parseInt(i64, value, 10));
 }
 
 /// Parse a JSON-number float: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
@@ -614,66 +585,14 @@ fn parseBool11(value: []const u8) ?bool {
 }
 
 /// Parse YAML 1.1 integers (decimal, 0-prefix octal, 0x hex, 0b binary, sexagesimal)
-fn parseInt11(value: []const u8) ?i64 {
-    if (value.len == 0) return null;
-
-    var s = value;
-    var negative = false;
-
-    if (s[0] == '+') {
-        s = s[1..];
-    } else if (s[0] == '-') {
-        negative = true;
-        s = s[1..];
-    }
-
-    if (s.len == 0) return null;
-
+fn parseInt11(value: []const u8) ?Typed {
     // Check for sexagesimal (contains colons with digits, e.g., 1:30:00)
-    if (std.mem.indexOfScalar(u8, s, ':') != null) {
-        const v = parseSexagesimal(s) orelse return null;
-        return if (negative) -v else v;
+    if (std.mem.indexOfScalar(u8, value, ':') != null) {
+        const signed = splitSign(value) orelse return null;
+        const v = parseSexagesimal(signed.digits) orelse return null;
+        return .{ .int = if (signed.negative) -v else v }; // digits only, so v >= 0
     }
-
-    // Binary: 0b...
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'b' or s[1] == 'B')) {
-        const v = std.fmt.parseInt(i64, s[2..], 2) catch return null;
-        return if (negative) -v else v;
-    }
-
-    // Octal: 0o... (YAML 1.2 style)
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'o' or s[1] == 'O')) {
-        const v = std.fmt.parseInt(i64, s[2..], 8) catch return null;
-        return if (negative) -v else v;
-    }
-
-    // Hex: 0x...
-    if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
-        const v = std.fmt.parseInt(i64, s[2..], 16) catch return null;
-        return if (negative) -v else v;
-    }
-
-    // Octal: 0... (YAML 1.1 style - leading zero)
-    if (s.len > 1 and s[0] == '0' and std.ascii.isDigit(s[1])) {
-        // Check all remaining chars are octal digits
-        for (s[1..]) |c| {
-            if (c < '0' or c > '7') return null; // Not valid octal
-        }
-        const v = std.fmt.parseInt(i64, s, 8) catch return null;
-        return if (negative) -v else v;
-    }
-
-    // Decimal (may contain underscores for readability in YAML 1.1)
-    var buf: [64]u8 = undefined;
-    var buf_len: usize = 0;
-    for (s) |c| {
-        if (c == '_') continue; // Skip underscores
-        if (buf_len >= buf.len) return null;
-        buf[buf_len] = c;
-        buf_len += 1;
-    }
-    const v = std.fmt.parseInt(i64, buf[0..buf_len], 10) catch return null;
-    return if (negative) -v else v;
+    return .fromInteger(integer.parse(.yaml11, value) orelse return null);
 }
 
 /// Parse sexagesimal integer (base 60): 1:30:00 = 1*3600 + 30*60 + 0 = 5400.
@@ -727,6 +646,7 @@ fn parseSexagesimalFloat(value: []const u8) ?f64 {
 
     // Add fractional part if present
     if (frac_part) |fp| {
+        for (fp) |c| if (!std.ascii.isDigit(c)) return null; // no sign, exponent or `inf`
         const frac = std.fmt.parseFloat(f64, fp) catch return null;
         var divisor: f64 = 1.0;
         for (0..fp.len) |_| {
@@ -739,15 +659,12 @@ fn parseSexagesimalFloat(value: []const u8) ?f64 {
 }
 
 /// Get canonical tag for a resolved value (for debug output)
-pub fn getCanonicalTag(value: Value) []const u8 {
+pub fn getCanonicalTag(value: Typed) []const u8 {
     return switch (value) {
         .null => "!!null",
         .bool => "!!bool",
         .int, .big_int => "!!int",
         .float, .inf_pos, .inf_neg, .nan => "!!float",
-        .str => "!!str",
-        .seq => "!!seq",
-        .map => "!!map",
     };
 }
 
@@ -791,34 +708,34 @@ test "resolver: YAML 1.1 boolean true/false" {
 
 test "resolver: YAML 1.1 octal with leading zero" {
     // 0755 = 493 in decimal
-    try std.testing.expectEqual(@as(?i64, 493), parseInt11("0755"));
+    try std.testing.expectEqual(Typed{ .int = 493 }, parseInt11("0755").?);
     // 010 = 8 in decimal
-    try std.testing.expectEqual(@as(?i64, 8), parseInt11("010"));
+    try std.testing.expectEqual(Typed{ .int = 8 }, parseInt11("010").?);
     // Negative
-    try std.testing.expectEqual(@as(?i64, -493), parseInt11("-0755"));
+    try std.testing.expectEqual(Typed{ .int = -493 }, parseInt11("-0755").?);
 }
 
 test "resolver: YAML 1.1 binary integers" {
-    try std.testing.expectEqual(@as(?i64, 5), parseInt11("0b101"));
-    try std.testing.expectEqual(@as(?i64, 255), parseInt11("0b11111111"));
-    try std.testing.expectEqual(@as(?i64, 15), parseInt11("0B1111"));
-    try std.testing.expectEqual(@as(?i64, -5), parseInt11("-0b101"));
+    try std.testing.expectEqual(Typed{ .int = 5 }, parseInt11("0b101").?);
+    try std.testing.expectEqual(Typed{ .int = 255 }, parseInt11("0b11111111").?);
+    try std.testing.expectEqual(Typed{ .int = 15 }, parseInt11("0B1111").?);
+    try std.testing.expectEqual(Typed{ .int = -5 }, parseInt11("-0b101").?);
 }
 
 test "resolver: YAML 1.1 sexagesimal integers" {
     // 1:30:00 = 1*3600 + 30*60 + 0 = 5400
-    try std.testing.expectEqual(@as(?i64, 5400), parseInt11("1:30:00"));
+    try std.testing.expectEqual(Typed{ .int = 5400 }, parseInt11("1:30:00").?);
     // 1:30 = 1*60 + 30 = 90
-    try std.testing.expectEqual(@as(?i64, 90), parseInt11("1:30"));
+    try std.testing.expectEqual(Typed{ .int = 90 }, parseInt11("1:30").?);
     // 10:20:30 = 10*3600 + 20*60 + 30 = 37230
-    try std.testing.expectEqual(@as(?i64, 37230), parseInt11("10:20:30"));
+    try std.testing.expectEqual(Typed{ .int = 37230 }, parseInt11("10:20:30").?);
     // Negative
-    try std.testing.expectEqual(@as(?i64, -90), parseInt11("-1:30"));
+    try std.testing.expectEqual(Typed{ .int = -90 }, parseInt11("-1:30").?);
 }
 
 test "resolver: YAML 1.1 underscores in integers" {
-    try std.testing.expectEqual(@as(?i64, 1000000), parseInt11("1_000_000"));
-    try std.testing.expectEqual(@as(?i64, -1000), parseInt11("-1_000"));
+    try std.testing.expectEqual(Typed{ .int = 1000000 }, parseInt11("1_000_000").?);
+    try std.testing.expectEqual(Typed{ .int = -1000 }, parseInt11("-1_000").?);
 }
 
 test "resolver: YAML 1.1 sexagesimal floats" {
@@ -830,13 +747,13 @@ test "resolver: YAML 1.1 sexagesimal floats" {
 
 test "resolver: YAML 1.2 core integers still work" {
     // YAML 1.2 octal with 0o prefix
-    try std.testing.expectEqual(@as(?i64, 493), parseInt("0o755"));
-    try std.testing.expectEqual(@as(?i64, 255), parseInt("0xff"));
-    try std.testing.expectEqual(@as(?i64, 42), parseInt("42"));
+    try std.testing.expectEqual(Typed{ .int = 493 }, resolveCoreSchema("0o755").?);
+    try std.testing.expectEqual(Typed{ .int = 255 }, resolveCoreSchema("0xff").?);
+    try std.testing.expectEqual(Typed{ .int = 42 }, resolveCoreSchema("42").?);
 }
 
 test "resolver: parseInt11 handles hex" {
-    try std.testing.expectEqual(@as(?i64, 255), parseInt11("0xff"));
-    try std.testing.expectEqual(@as(?i64, 16), parseInt11("0x10"));
-    try std.testing.expectEqual(@as(?i64, -255), parseInt11("-0xFF"));
+    try std.testing.expectEqual(Typed{ .int = 255 }, parseInt11("0xff").?);
+    try std.testing.expectEqual(Typed{ .int = 16 }, parseInt11("0x10").?);
+    try std.testing.expectEqual(Typed{ .int = -255 }, parseInt11("-0xFF").?);
 }

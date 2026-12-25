@@ -6,7 +6,7 @@
 #   make clean        - Clean build artifacts
 #   make help         - Show this help message
 
-.PHONY: all build test clean check fmt help ci release
+.PHONY: all build test test-no-thread-pool clean check fmt help ci release
 
 # Default target - build and run all tests
 all: build test
@@ -23,6 +23,11 @@ build:
 test:
 	@echo "Running unit tests..."
 	@zig build test --summary all
+
+# Run the tests without the thread pool dependency
+test-no-thread-pool:
+	@echo "Running tests without the thread pool..."
+	@zig build check test -Dthread-pool=false --summary all
 
 # Clean build artifacts
 clean:
@@ -60,7 +65,7 @@ test-all-optimizations: test test-release-safe test-release-fast test-release-sm
 	@echo "All optimization level tests completed"
 
 # Continuous integration target
-ci: clean build test
+ci: clean build test test-no-thread-pool
 	@echo ""
 	@echo "CI pipeline completed successfully!"
 
@@ -106,6 +111,7 @@ help:
 	@echo "  all              - Build and run all tests (default)"
 	@echo "  build            - Build the library"
 	@echo "  test             - Run unit tests"
+	@echo "  test-no-thread-pool - Run tests with -Dthread-pool=false"
 	@echo ""
 	@echo "Development Targets:"
 	@echo "  clean            - Remove build artifacts"
@@ -126,7 +132,7 @@ help:
 	@echo "Release:"
 	@echo "  release VERSION=x.y.z - Create and push a new release tag"
 	@echo ""
-	@echo "Requirements:
-	@echo "  - Zig 0.15.1 or compatible"
+	@echo "Requirements:"
+	@echo "  - Zig 0.16.0 or compatible"
 	@echo ""
 	@echo "For more information, see README.md"

@@ -10,8 +10,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     std.debug.print("=== Error Handling Example ===\n\n", .{});
@@ -35,7 +35,7 @@ fn handleParseErrors(allocator: std.mem.Allocator) !void {
     const invalid_cases = [_]struct { input: []const u8, desc: []const u8 }{
         .{ .input = "a: [b", .desc = "Unterminated flow sequence" },
         .{ .input = "{a: b", .desc = "Unterminated flow mapping" },
-        .{ .input = "  bad indent", .desc = "Invalid indentation" },
+        .{ .input = "a:\n    b: 1\n  c: 2", .desc = "Invalid indentation" },
         .{ .input = "\"unterminated", .desc = "Unterminated string" },
         .{ .input = "*undefined_anchor", .desc = "Undefined anchor" },
     };
@@ -44,15 +44,28 @@ fn handleParseErrors(allocator: std.mem.Allocator) !void {
         std.debug.print("\n  Testing: {s}\n", .{tc.desc});
         std.debug.print("  Input: {s}\n", .{tc.input});
 
-        _ = yaml.loadAll(allocator, tc.input, .{}) catch |err| {
+        if (loadAndResolve(allocator, tc.input)) |_| {
+            return error.UnexpectedSuccess;
+        } else |err| {
             std.debug.print("  Error: {s}\n", .{@errorName(err)});
-            continue;
-        };
-
-        std.debug.print("  Unexpectedly succeeded\n", .{});
+        }
     }
 
     std.debug.print("\n", .{});
+}
+
+/// Syntax errors come from loadAll, undefined anchors from resolveToValue.
+fn loadAndResolve(allocator: std.mem.Allocator, input: []const u8) !void {
+    const docs = try yaml.loadAll(allocator, input, .{});
+    defer {
+        for (docs) |*d| d.deinit();
+        allocator.free(docs);
+    }
+
+    for (docs) |*doc| {
+        const value = try yaml.resolveToValue(allocator, doc, .{});
+        yaml.freeValue(allocator, &value);
+    }
 }
 
 fn handleWithDetails(allocator: std.mem.Allocator) !void {
@@ -84,8 +97,8 @@ fn handleWithDetails(allocator: std.mem.Allocator) !void {
         defer allocator.free(formatted);
         std.debug.print("  Formatted: {s}\n", .{formatted});
     } else {
-        std.debug.print("\nUnexpectedly succeeded\n", .{});
         result.deinit(allocator);
+        return error.UnexpectedSuccess;
     }
 
     std.debug.print("\n", .{});
@@ -111,11 +124,11 @@ fn handleStreamingErrors(allocator: std.mem.Allocator) !void {
                 std.debug.print("  Message: {s}\n", .{parse_error.message()});
                 std.debug.print("  Location: line {d}, column {d}\n", .{ parse_error.line, parse_error.col });
 
-                // Write to stderr
-                const stderr = std.io.getStdErr().writer();
-                stderr.print("  Full error: ", .{}) catch {};
-                yaml.writeError(stderr, parse_error) catch {};
-                stderr.print("\n", .{}) catch {};
+                // Write to any std.Io.Writer, here a buffer
+                var buffer: [256]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&buffer);
+                try yaml.writeError(&writer, parse_error);
+                std.debug.print("  Full error: {s}\n", .{writer.buffered()});
             }
             break;
         };
@@ -123,7 +136,7 @@ fn handleStreamingErrors(allocator: std.mem.Allocator) !void {
         event_count += 1;
         std.debug.print("  Event {d}: {s}\n", .{ event_count, @tagName(event) });
 
-        if (event == .stream_end) break;
+        if (event == .stream_end) return error.UnexpectedSuccess;
     }
 
     std.debug.print("\n", .{});
@@ -133,35 +146,37 @@ fn handleResourceLimits(allocator: std.mem.Allocator) !void {
     std.debug.print("--- Resource Limit Errors ---\n", .{});
 
     // Create a deeply nested structure
-    var deeply_nested = std.ArrayList(u8).init(allocator);
-    defer deeply_nested.deinit();
+    var deeply_nested: std.ArrayList(u8) = .empty;
+    defer deeply_nested.deinit(allocator);
 
     // Build nested structure: [[[[...]]]]
     for (0..50) |_| {
-        try deeply_nested.append('[');
+        try deeply_nested.append(allocator, '[');
     }
-    try deeply_nested.appendSlice("value");
+    try deeply_nested.appendSlice(allocator, "value");
     for (0..50) |_| {
-        try deeply_nested.append(']');
+        try deeply_nested.append(allocator, ']');
     }
 
     std.debug.print("Testing with depth limit of 10...\n", .{});
 
-    _ = yaml.loadAll(allocator, deeply_nested.items, .{
-        .max_depth = 10,
-    }) catch |err| {
-        std.debug.print("  Error: {s}\n", .{@errorName(err)});
-    };
+    try expectLoadError(allocator, deeply_nested.items, .{ .max_depth = 10 });
 
     // Test with byte limit
     const large_scalar = "x" ** 100;
     std.debug.print("\nTesting with scalar size limit of 50 bytes...\n", .{});
 
-    _ = yaml.loadAll(allocator, large_scalar, .{
-        .max_scalar_bytes = 50,
-    }) catch |err| {
-        std.debug.print("  Error: {s}\n", .{@errorName(err)});
-    };
+    try expectLoadError(allocator, large_scalar, .{ .max_scalar_bytes = 50 });
 
     std.debug.print("\n", .{});
+}
+
+fn expectLoadError(allocator: std.mem.Allocator, input: []const u8, options: yaml.ParseOptions) !void {
+    var result = yaml.loadAllWithDetails(allocator, input, options);
+    if (result.parse_error) |err| {
+        std.debug.print("  Error: {s}\n", .{@tagName(err.code)});
+    } else {
+        result.deinit(allocator);
+        return error.UnexpectedSuccess;
+    }
 }

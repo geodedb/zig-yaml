@@ -7,6 +7,8 @@
 const std = @import("std");
 const resolver = @import("resolver.zig");
 const composer = @import("composer.zig");
+const float_text = @import("float_text.zig");
+const integer = @import("integer.zig");
 
 /// Serialize resolved values to compact JSON: {"d":[ ... ]}
 /// Maps are encoded as {"@":[[k,v],...]}
@@ -57,14 +59,14 @@ fn writeValue(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), val: res
             try buffer.appendSlice(allocator, str);
         },
         .big_int => |s| {
+            const text = integer.canonical(s) orelse return error.InvalidInteger;
             try buffer.append(allocator, '"');
-            try buffer.appendSlice(allocator, s);
+            try buffer.appendSlice(allocator, text);
             try buffer.append(allocator, '"');
         },
         .float => |f| {
-            var buf: [64]u8 = undefined;
-            const str = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
-            try buffer.appendSlice(allocator, str);
+            var buf: [float_text.max_len]u8 = undefined;
+            try buffer.appendSlice(allocator, float_text.format(&buf, f));
         },
         .inf_pos => try buffer.appendSlice(allocator, "\".inf\""),
         .inf_neg => try buffer.appendSlice(allocator, "\"-.inf\""),
@@ -98,28 +100,26 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
 
     switch (node.*) {
         .s => |s| {
-            try buffer.appendSlice(allocator, "{\"k\":\"s\",\"t\":\"");
+            try buffer.appendSlice(allocator, "{\"k\":\"s\",\"t\":");
             // For non-specific tags, infer the canonical tag from the value
             const tag = if (isNonSpecificTag(s.meta.tag))
-                inferScalarTag(s.v, .core)
+                inferScalarTag(s.meta.tag, s.style, s.v, doc.schema)
             else
                 compressTag(s.meta.tag);
-            try buffer.appendSlice(allocator, tag);
-            try buffer.appendSlice(allocator, "\",\"v\":");
+            try writeJsonString(allocator, buffer, tag);
+            try buffer.appendSlice(allocator, ",\"v\":");
             try writeJsonString(allocator, buffer, s.v);
             if (s.meta.anchor) |anchor| {
-                try buffer.appendSlice(allocator, ",\"a\":\"");
-                try buffer.appendSlice(allocator, anchor);
-                try buffer.append(allocator, '"');
+                try buffer.appendSlice(allocator, ",\"a\":");
+                try writeJsonString(allocator, buffer, anchor);
             }
             try buffer.append(allocator, '}');
         },
         .q => |q| {
             try buffer.appendSlice(allocator, "{\"k\":\"q\"");
             if (q.meta.anchor) |anchor| {
-                try buffer.appendSlice(allocator, ",\"a\":\"");
-                try buffer.appendSlice(allocator, anchor);
-                try buffer.append(allocator, '"');
+                try buffer.appendSlice(allocator, ",\"a\":");
+                try writeJsonString(allocator, buffer, anchor);
             }
             try buffer.appendSlice(allocator, ",\"i\":[");
             for (q.items, 0..) |item_id, i| {
@@ -131,9 +131,8 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
         .m => |m| {
             try buffer.appendSlice(allocator, "{\"k\":\"m\"");
             if (m.meta.anchor) |anchor| {
-                try buffer.appendSlice(allocator, ",\"a\":\"");
-                try buffer.appendSlice(allocator, anchor);
-                try buffer.append(allocator, '"');
+                try buffer.appendSlice(allocator, ",\"a\":");
+                try writeJsonString(allocator, buffer, anchor);
             }
             try buffer.appendSlice(allocator, ",\"i\":[");
             for (m.items, 0..) |item, i| {
@@ -147,14 +146,15 @@ fn writeGraphNode(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), doc:
             try buffer.appendSlice(allocator, "]}");
         },
         .a => |alias_name| {
-            try buffer.appendSlice(allocator, "{\"k\":\"*\",\"r\":\"");
-            try buffer.appendSlice(allocator, alias_name);
-            try buffer.appendSlice(allocator, "\"}");
+            try buffer.appendSlice(allocator, "{\"k\":\"*\",\"r\":");
+            try writeJsonString(allocator, buffer, alias_name);
+            try buffer.append(allocator, '}');
         },
     }
 }
 
 fn writeJsonString(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), s: []const u8) !void {
+    if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
     try buffer.append(allocator, '"');
     for (s) |c| {
         switch (c) {
@@ -176,10 +176,6 @@ fn writeJsonString(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), s: 
 
 /// Compress standard YAML tags to short form
 fn compressTag(tag: []const u8) []const u8 {
-    if (std.mem.eql(u8, tag, "tag:yaml.org,2002:null") or std.mem.eql(u8, tag, "!")) {
-        // For non-specific tag, determine type from context (done elsewhere)
-        // Return as-is for now
-    }
     if (std.mem.eql(u8, tag, "tag:yaml.org,2002:null")) return "!!null";
     if (std.mem.eql(u8, tag, "tag:yaml.org,2002:bool")) return "!!bool";
     if (std.mem.eql(u8, tag, "tag:yaml.org,2002:int")) return "!!int";
@@ -201,7 +197,7 @@ pub fn getResolvedTag(doc: *const composer.Document, node_id: composer.NodeId, s
                 return compressTag(s.meta.tag);
             }
             // Infer tag from value based on schema
-            return inferScalarTag(s.v, schema);
+            return inferScalarTag(s.meta.tag, s.style, s.v, schema);
         },
         .q => return "!!seq",
         .m => return "!!map",
@@ -213,194 +209,8 @@ fn isNonSpecificTag(tag: []const u8) bool {
     return std.mem.eql(u8, tag, "!") or std.mem.eql(u8, tag, "?") or tag.len == 0;
 }
 
-fn inferScalarTag(value: []const u8, schema: resolver.Schema) []const u8 {
-    switch (schema) {
-        .failsafe => return "!!str",
-        .json, .core => {
-            // Null
-            if (value.len == 0 or
-                std.mem.eql(u8, value, "null") or
-                std.mem.eql(u8, value, "Null") or
-                std.mem.eql(u8, value, "NULL") or
-                std.mem.eql(u8, value, "~"))
-            {
-                return "!!null";
-            }
-            // Bool
-            if (std.mem.eql(u8, value, "true") or
-                std.mem.eql(u8, value, "True") or
-                std.mem.eql(u8, value, "TRUE") or
-                std.mem.eql(u8, value, "false") or
-                std.mem.eql(u8, value, "False") or
-                std.mem.eql(u8, value, "FALSE"))
-            {
-                return "!!bool";
-            }
-            // Int
-            if (looksLikeInt(value)) {
-                return "!!int";
-            }
-            // Float
-            if (looksLikeFloat(value)) {
-                return "!!float";
-            }
-            return "!!str";
-        },
-        .yaml11 => {
-            // YAML 1.1 null
-            if (value.len == 0 or
-                std.mem.eql(u8, value, "null") or
-                std.mem.eql(u8, value, "Null") or
-                std.mem.eql(u8, value, "NULL") or
-                std.mem.eql(u8, value, "~"))
-            {
-                return "!!null";
-            }
-            // YAML 1.1 Bool (yes/no, on/off, y/n in addition to true/false)
-            if (std.ascii.eqlIgnoreCase(value, "true") or
-                std.ascii.eqlIgnoreCase(value, "false") or
-                std.ascii.eqlIgnoreCase(value, "yes") or
-                std.ascii.eqlIgnoreCase(value, "no") or
-                std.ascii.eqlIgnoreCase(value, "on") or
-                std.ascii.eqlIgnoreCase(value, "off") or
-                std.ascii.eqlIgnoreCase(value, "y") or
-                std.ascii.eqlIgnoreCase(value, "n"))
-            {
-                return "!!bool";
-            }
-            // Int (includes 0-prefix octal, binary, sexagesimal)
-            if (looksLikeInt11(value)) {
-                return "!!int";
-            }
-            // Float
-            if (looksLikeFloat(value)) {
-                return "!!float";
-            }
-            return "!!str";
-        },
-    }
-}
-
-fn looksLikeInt(value: []const u8) bool {
-    if (value.len == 0) return false;
-
-    var i: usize = 0;
-    if (value[0] == '+' or value[0] == '-') {
-        i = 1;
-        if (i >= value.len) return false;
-    }
-
-    // Hex
-    if (value.len > i + 2 and value[i] == '0' and (value[i + 1] == 'x' or value[i + 1] == 'X')) {
-        for (value[i + 2 ..]) |c| {
-            if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Octal
-    if (value.len > i + 2 and value[i] == '0' and (value[i + 1] == 'o' or value[i + 1] == 'O')) {
-        for (value[i + 2 ..]) |c| {
-            if (c < '0' or c > '7') return false;
-        }
-        return true;
-    }
-
-    // Decimal
-    for (value[i..]) |c| {
-        if (c < '0' or c > '9') return false;
-    }
-    return value.len > i;
-}
-
-fn looksLikeInt11(value: []const u8) bool {
-    if (value.len == 0) return false;
-
-    var i: usize = 0;
-    if (value[0] == '+' or value[0] == '-') {
-        i = 1;
-        if (i >= value.len) return false;
-    }
-
-    // Hex: 0x...
-    if (value.len > i + 2 and value[i] == '0' and (value[i + 1] == 'x' or value[i + 1] == 'X')) {
-        for (value[i + 2 ..]) |c| {
-            if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Binary: 0b...
-    if (value.len > i + 2 and value[i] == '0' and (value[i + 1] == 'b' or value[i + 1] == 'B')) {
-        for (value[i + 2 ..]) |c| {
-            if (c != '0' and c != '1') return false;
-        }
-        return true;
-    }
-
-    // Octal: 0o... (YAML 1.2 style)
-    if (value.len > i + 2 and value[i] == '0' and (value[i + 1] == 'o' or value[i + 1] == 'O')) {
-        for (value[i + 2 ..]) |c| {
-            if (c < '0' or c > '7') return false;
-        }
-        return true;
-    }
-
-    // Octal: 0... (YAML 1.1 style - leading zero with digits)
-    if (value.len > i + 1 and value[i] == '0' and value[i + 1] >= '0' and value[i + 1] <= '9') {
-        for (value[i + 1 ..]) |c| {
-            if (c < '0' or c > '7') return false;
-        }
-        return true;
-    }
-
-    // Sexagesimal: contains colons (e.g., 1:30:00)
-    if (std.mem.indexOfScalar(u8, value[i..], ':') != null) {
-        for (value[i..]) |c| {
-            if (c != ':' and (c < '0' or c > '9')) return false;
-        }
-        return true;
-    }
-
-    // Decimal (may contain underscores)
-    for (value[i..]) |c| {
-        if (c != '_' and (c < '0' or c > '9')) return false;
-    }
-    return value.len > i;
-}
-
-fn looksLikeFloat(value: []const u8) bool {
-    // Special values
-    if (std.mem.eql(u8, value, ".inf") or
-        std.mem.eql(u8, value, ".Inf") or
-        std.mem.eql(u8, value, ".INF") or
-        std.mem.eql(u8, value, "+.inf") or
-        std.mem.eql(u8, value, "+.Inf") or
-        std.mem.eql(u8, value, "+.INF") or
-        std.mem.eql(u8, value, "-.inf") or
-        std.mem.eql(u8, value, "-.Inf") or
-        std.mem.eql(u8, value, "-.INF") or
-        std.mem.eql(u8, value, ".nan") or
-        std.mem.eql(u8, value, ".NaN") or
-        std.mem.eql(u8, value, ".NAN"))
-    {
-        return true;
-    }
-
-    // Standard float: must have . or e/E
-    var has_dot = false;
-    var has_exp = false;
-    for (value) |c| {
-        if (c == '.') has_dot = true;
-        if (c == 'e' or c == 'E') has_exp = true;
-    }
-    if (!has_dot and !has_exp) return false;
-
-    // Validate it parses as float
-    _ = std.fmt.parseFloat(f64, value) catch return false;
-    return true;
+fn inferScalarTag(tag: []const u8, style: composer.ScalarStyle, value: []const u8, schema: resolver.Schema) []const u8 {
+    if (resolver.isStringByStyle(tag, style)) return "!!str";
+    const typed = resolver.resolvePlain(schema, value) orelse return "!!str";
+    return resolver.getCanonicalTag(typed);
 }

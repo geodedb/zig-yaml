@@ -4,19 +4,21 @@
 //! Comptime YAML Parser
 //! Parses YAML at compile time for embedding configuration.
 //!
-//! Supports a subset of YAML features suitable for configuration:
-//! - Simple key-value mappings
-//! - Sequences (lists)
-//! - String values
-//! - Null, boolean, and integer values
+//! Reads a subset of YAML like the runtime parser does with the core schema:
+//! - block mappings and sequences, also `- a: 1` and `- - 1`
+//! - flow mappings and sequences, also over several lines
+//! - plain and quoted scalars on one line, with all escapes
 //!
-//! Not supported at comptime (use runtime parser for these):
-//! - Anchors and aliases
-//! - Tags
-//! - Complex multi-line scalars
-//! - Flow collections
+//! Everything else is a compile error: anchors, aliases, tags, directives,
+//! block scalars, scalars over several lines, keys with `?` or that are
+//! collections, `[a: b]`, and more than one document. The runtime scanner
+//! cannot run at compile time, because it allocates; the character classes and
+//! the types of plain scalars are shared with it.
 
 const std = @import("std");
+const chars = @import("chars.zig");
+const integer = @import("integer.zig");
+const resolver = @import("resolver.zig");
 
 /// Comptime YAML value representation
 pub const Value = union(enum) {
@@ -85,11 +87,17 @@ pub const Value = union(enum) {
 };
 
 /// Parse YAML string at compile time.
-/// Returns the root value of the first document.
+/// Returns the root value of the only document. What cannot be read is a
+/// compile error.
 pub fn parse(comptime input: []const u8) Value {
     comptime {
-        var parser = Parser.init(input);
-        return parser.parseDocument();
+        return switch (tryParse(input)) {
+            .value => |value| value,
+            .failure => |failure| @compileError(std.fmt.comptimePrint(
+                "YAML line {d}: {s} (the runtime parser may read this)",
+                .{ failure.line, failure.message },
+            )),
+        };
     }
 }
 
@@ -99,431 +107,409 @@ pub fn parseField(comptime input: []const u8, comptime field: []const u8) ?Value
     return root.get(field);
 }
 
-const Parser = struct {
-    input: []const u8,
-    pos: usize,
-    line: usize,
-    col: usize,
-    indent_stack: [64]usize,
-    indent_depth: usize,
+pub const Failure = struct { line: usize, message: []const u8 };
+pub const Result = union(enum) { value: Value, failure: Failure };
 
-    fn init(input: []const u8) Parser {
-        return .{
-            .input = input,
-            .pos = 0,
-            .line = 1,
-            .col = 1,
-            .indent_stack = [_]usize{0} ** 64,
-            .indent_depth = 0,
+/// Like `parse`, but returns what is wrong with the input.
+pub fn tryParse(comptime input: []const u8) Result {
+    comptime {
+        @setEvalBranchQuota(10_000 + input.len * 200);
+        var parser = Parser{ .input = input };
+        const value = parser.parseDocument() catch return .{ .failure = .{ .line = parser.line, .message = parser.message } };
+        return .{ .value = value };
+    }
+}
+
+const Key = struct {
+    text: []const u8,
+    /// What it is if it is no string
+    typed: ?resolver.Typed,
+
+    /// Whether both keys have the same value. The runtime parser accepts `1`
+    /// next to `"1"`, but here `get` could not tell them apart.
+    fn isSame(self: Key, other: Key) bool {
+        if (std.mem.eql(u8, self.text, other.text)) return true;
+        const a = self.typed orelse return false;
+        const b = other.typed orelse return false;
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .null, .inf_pos, .inf_neg, .nan => true,
+            .bool => |v| v == b.bool,
+            .int => |v| v == b.int,
+            .big_int => |v| bigValue(v) == bigValue(b.big_int),
+            // Like the runtime parser, -0.0 is another key than 0.0.
+            .float => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float)),
         };
     }
 
-    fn parseDocument(self: *Parser) Value {
-        self.skipWhitespaceAndComments();
-
-        // Skip document start marker if present
-        if (self.startsWith("---")) {
-            self.advance(3);
-            self.skipToNextLine();
+    fn bigValue(literal: integer.Literal) comptime_int {
+        var value = 0;
+        for (literal.digits) |c| {
+            const digit = std.fmt.charToDigit(c, literal.base) catch unreachable;
+            value = value * @as(comptime_int, literal.base) + @as(comptime_int, digit);
         }
+        return if (literal.negative) -value else value;
+    }
+};
 
-        return self.parseValue(0);
+/// Runs at compile time only: it builds slices with `++`.
+const Parser = struct {
+    input: []const u8,
+    pos: usize = 0,
+    line: usize = 1,
+    line_start: usize = 0,
+    message: []const u8 = "",
+    depth: usize = 0,
+
+    const Error = error{Unreadable};
+    const max_depth = 64;
+
+    fn fail(self: *Parser, message: []const u8) Error {
+        self.message = message;
+        return error.Unreadable;
     }
 
-    fn parseValue(self: *Parser, _: usize) Value {
-        self.skipWhitespaceAndComments();
-
-        if (self.isAtEnd()) {
-            return .null;
-        }
-
-        const indent = self.currentIndent();
-
-        // Check for sequence item
-        if (self.peek() == '-' and self.peekAt(1) == ' ') {
-            return self.parseSequence(indent);
-        }
-
-        // Check for mapping key
-        if (self.isAlphanumeric(self.peek()) or self.peek() == '"' or self.peek() == '\'') {
-            // Look ahead for colon
-            var look = self.pos;
-            while (look < self.input.len and self.input[look] != ':' and self.input[look] != '\n') {
-                look += 1;
-            }
-            if (look < self.input.len and self.input[look] == ':') {
-                return self.parseMapping(indent);
-            }
-        }
-
-        // Parse as scalar
-        return self.parseScalar();
-    }
-
-    fn parseSequence(self: *Parser, seq_indent: usize) Value {
-        var items: [256]Value = undefined;
-        var count: usize = 0;
-
-        while (!self.isAtEnd()) {
-            self.skipWhitespaceAndComments();
-
-            const indent = self.currentIndent();
-            if (indent < seq_indent) break;
-            if (indent != seq_indent) break;
-
-            if (self.peek() != '-') break;
-            self.advance(1); // Skip -
-
-            // Skip space after -
-            if (self.peek() == ' ') {
-                self.advance(1);
-            }
-
-            const item_indent = if (self.peek() == '\n') seq_indent + 2 else self.col;
-            self.skipSpaces();
-
-            if (count >= items.len) @compileError("yaml comptime: block sequence exceeds 256 items; split the document or use the runtime parser");
-
-            if (self.peek() == '\n') {
-                self.skipToNextLine();
-                items[count] = self.parseValue(item_indent);
-            } else {
-                items[count] = self.parseValue(item_indent);
-            }
-
-            count += 1;
-            self.skipToNextLine();
-        }
-
-        const result = items[0..count].*;
-        return .{ .seq = &result };
-    }
-
-    fn parseMapping(self: *Parser, map_indent: usize) Value {
-        var items: [128]Value.KVPair = undefined;
-        var count: usize = 0;
-
-        while (!self.isAtEnd()) {
-            self.skipWhitespaceAndComments();
-
-            const indent = self.currentIndent();
-            if (indent < map_indent) break;
-            if (indent != map_indent) break;
-
-            // Parse key
-            const key = self.parseKey();
-            if (key.len == 0) break;
-
-            // Expect colon
-            if (self.peek() != ':') break;
-            self.advance(1);
-
-            // Skip space after colon
-            self.skipSpaces();
-
-            // Parse value
-            var value: Value = undefined;
-            if (self.peek() == '\n' or self.isAtEnd()) {
-                // Value on next line (nested structure)
-                self.skipToNextLine();
-                const value_indent = map_indent + 2;
-                value = self.parseValue(value_indent);
-            } else {
-                // Value on same line
-                value = self.parseInlineValue();
-                self.skipToNextLine();
-            }
-
-            if (count >= items.len) @compileError("yaml comptime: block mapping exceeds 128 keys; split the document or use the runtime parser");
-            items[count] = .{ .key = key, .value = value };
-            count += 1;
-        }
-
-        const result = items[0..count].*;
-        return .{ .map = &result };
-    }
-
-    fn parseKey(self: *Parser) []const u8 {
-        const start = self.pos;
-
-        // Quoted key
-        if (self.peek() == '"' or self.peek() == '\'') {
-            return self.parseQuotedString();
-        }
-
-        // Plain key
-        while (!self.isAtEnd() and self.peek() != ':' and self.peek() != '\n') {
-            self.advance(1);
-        }
-
-        return std.mem.trim(u8, self.input[start..self.pos], " \t");
-    }
-
-    fn parseInlineValue(self: *Parser) Value {
-        self.skipSpaces();
-
-        // Flow sequence
-        if (self.peek() == '[') {
-            return self.parseFlowSequence();
-        }
-
-        // Flow mapping
-        if (self.peek() == '{') {
-            return self.parseFlowMapping();
-        }
-
-        return self.parseScalar();
-    }
-
-    fn parseScalar(self: *Parser) Value {
-        // Quoted string
-        if (self.peek() == '"' or self.peek() == '\'') {
-            return .{ .str = self.parseQuotedString() };
-        }
-
-        const start = self.pos;
-        while (!self.isAtEnd() and self.peek() != '\n' and self.peek() != '#') {
-            self.advance(1);
-        }
-
-        const raw = std.mem.trim(u8, self.input[start..self.pos], " \t");
-
-        // Try to parse as special values
-        if (raw.len == 0 or std.mem.eql(u8, raw, "null") or std.mem.eql(u8, raw, "~")) {
-            return .null;
-        }
-
-        if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "True") or std.mem.eql(u8, raw, "TRUE")) {
-            return .{ .bool = true };
-        }
-
-        if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "False") or std.mem.eql(u8, raw, "FALSE")) {
-            return .{ .bool = false };
-        }
-
-        // Try integer
-        if (std.fmt.parseInt(i64, raw, 10)) |i| {
-            return .{ .int = i };
-        } else |_| {}
-
-        return .{ .str = raw };
-    }
-
-    fn parseQuotedString(self: *Parser) []const u8 {
-        const quote = self.peek();
-        self.advance(1);
-
-        const start = self.pos;
-        while (!self.isAtEnd() and self.peek() != quote) {
-            if (self.peek() == '\\') {
-                self.advance(1); // Skip escape
-            }
-            self.advance(1);
-        }
-
-        const result = self.input[start..self.pos];
-        if (!self.isAtEnd()) {
-            self.advance(1); // Skip closing quote
-        }
-
-        return result;
-    }
-
-    fn parseFlowSequence(self: *Parser) Value {
-        self.advance(1); // Skip [
-
-        var items: [64]Value = undefined;
-        var count: usize = 0;
-
-        while (!self.isAtEnd() and self.peek() != ']') {
-            self.skipSpaces();
-
-            if (self.peek() == ',') {
-                self.advance(1);
-                continue;
-            }
-
-            if (self.peek() == ']') break;
-
-            if (count >= items.len) @compileError("yaml comptime: flow sequence exceeds 64 items; split the document or use the runtime parser");
-            items[count] = self.parseFlowValue();
-            count += 1;
-
-            self.skipSpaces();
-            if (self.peek() == ',') {
-                self.advance(1);
-            }
-        }
-
-        if (!self.isAtEnd()) {
-            self.advance(1); // Skip ]
-        }
-
-        const result = items[0..count].*;
-        return .{ .seq = &result };
-    }
-
-    fn parseFlowMapping(self: *Parser) Value {
-        self.advance(1); // Skip {
-
-        var items: [64]Value.KVPair = undefined;
-        var count: usize = 0;
-
-        while (!self.isAtEnd() and self.peek() != '}') {
-            self.skipSpaces();
-
-            if (self.peek() == ',') {
-                self.advance(1);
-                continue;
-            }
-
-            if (self.peek() == '}') break;
-
-            const key = self.parseKey();
-            if (self.peek() == ':') {
-                self.advance(1);
-            }
-            self.skipSpaces();
-
-            const value = self.parseFlowValue();
-
-            if (count >= items.len) @compileError("yaml comptime: flow mapping exceeds 64 keys; split the document or use the runtime parser");
-            items[count] = .{ .key = key, .value = value };
-            count += 1;
-
-            self.skipSpaces();
-            if (self.peek() == ',') {
-                self.advance(1);
-            }
-        }
-
-        if (!self.isAtEnd()) {
-            self.advance(1); // Skip }
-        }
-
-        const result = items[0..count].*;
-        return .{ .map = &result };
-    }
-
-    fn parseFlowValue(self: *Parser) Value {
-        self.skipSpaces();
-
-        if (self.peek() == '[') {
-            return self.parseFlowSequence();
-        }
-
-        if (self.peek() == '{') {
-            return self.parseFlowMapping();
-        }
-
-        // Parse until , or ] or }
-        const start = self.pos;
-        while (!self.isAtEnd()) {
-            const c = self.peek();
-            if (c == ',' or c == ']' or c == '}' or c == '\n') break;
-            self.advance(1);
-        }
-
-        const raw = std.mem.trim(u8, self.input[start..self.pos], " \t");
-
-        // Try special values
-        if (raw.len == 0 or std.mem.eql(u8, raw, "null")) {
-            return .null;
-        }
-        if (std.mem.eql(u8, raw, "true")) {
-            return .{ .bool = true };
-        }
-        if (std.mem.eql(u8, raw, "false")) {
-            return .{ .bool = false };
-        }
-        if (std.fmt.parseInt(i64, raw, 10)) |i| {
-            return .{ .int = i };
-        } else |_| {}
-
-        return .{ .str = raw };
-    }
-
-    // Helper functions
-    fn peek(self: *Parser) u8 {
-        if (self.pos >= self.input.len) return 0;
-        return self.input[self.pos];
-    }
-
-    fn peekAt(self: *Parser, offset: usize) u8 {
-        const idx = self.pos + offset;
-        if (idx >= self.input.len) return 0;
-        return self.input[idx];
-    }
-
-    fn advance(self: *Parser, count: usize) void {
-        var i: usize = 0;
-        while (i < count and self.pos < self.input.len) : (i += 1) {
-            if (self.input[self.pos] == '\n') {
-                self.line += 1;
-                self.col = 1;
-            } else {
-                self.col += 1;
-            }
-            self.pos += 1;
-        }
-    }
-
-    fn isAtEnd(self: *Parser) bool {
+    fn atEnd(self: *const Parser) bool {
         return self.pos >= self.input.len;
     }
 
-    fn startsWith(self: *Parser, prefix: []const u8) bool {
-        if (self.pos + prefix.len > self.input.len) return false;
-        return std.mem.eql(u8, self.input[self.pos..][0..prefix.len], prefix);
+    fn column(self: *const Parser) usize {
+        return self.pos - self.line_start;
     }
 
-    fn skipSpaces(self: *Parser) void {
-        while (!self.isAtEnd() and (self.peek() == ' ' or self.peek() == '\t')) {
-            self.advance(1);
+    fn atMarker(self: *const Parser) bool {
+        return self.pos == self.line_start and chars.isDocumentMarkerAt(self.input, self.pos);
+    }
+
+    fn atLineEnd(self: *const Parser) bool {
+        return self.atEnd() or chars.isBreak(self.input[self.pos]);
+    }
+
+    fn skipBlanks(self: *Parser) void {
+        while (!self.atEnd() and chars.isBlank(self.input[self.pos])) self.pos += 1;
+    }
+
+    /// Move over white space and a comment to the end of the line.
+    fn skipLineEnd(self: *Parser) void {
+        const start = self.pos;
+        self.skipBlanks();
+        if (self.atEnd() or self.input[self.pos] != '#') return;
+        if (self.pos == start and self.pos != self.line_start) return;
+        while (!self.atLineEnd()) self.pos += 1;
+    }
+
+    fn skipBreak(self: *Parser) void {
+        if (std.mem.startsWith(u8, self.input[self.pos..], "\r\n")) self.pos += 1;
+        self.pos += 1;
+        self.line += 1;
+        self.line_start = self.pos;
+    }
+
+    /// Move to the next text, from the end of a node or its indicator. The text
+    /// is either on the same line or indented by its column.
+    fn skipToText(self: *Parser) Error!void {
+        while (true) {
+            self.skipLineEnd();
+            if (self.atEnd() or !chars.isBreak(self.input[self.pos])) return;
+            self.skipBreak();
+            while (!self.atEnd() and self.input[self.pos] == ' ') self.pos += 1;
+            if (self.atEnd() or self.input[self.pos] != '\t') continue;
+            self.skipLineEnd();
+            if (!self.atLineEnd()) return self.fail("a tab in the indentation");
         }
     }
 
-    fn skipToNextLine(self: *Parser) void {
-        while (!self.isAtEnd() and self.peek() != '\n') {
-            self.advance(1);
+    fn parseDocument(self: *Parser) Error!Value {
+        if (std.mem.startsWith(u8, self.input, chars.byte_order_mark)) {
+            self.pos = chars.byte_order_mark.len;
+            self.line_start = self.pos;
         }
-        if (!self.isAtEnd()) {
-            self.advance(1); // Skip newline
+        while (!self.atEnd() and self.input[self.pos] == ' ') self.pos += 1;
+        if (!self.atEnd() and self.input[self.pos] == '\t') return self.fail("a tab in the indentation");
+        try self.skipToText();
+        if (self.atEnd()) return .null;
+
+        const value = value: {
+            if (!self.atMarker() or self.input[self.pos] != '-') break :value try self.parseBlockNode(0);
+            self.pos += 3;
+            self.skipLineEnd();
+            if (!self.atLineEnd()) break :value try self.parseInline(0);
+            try self.skipToText();
+            break :value try self.parseBlockNode(0);
+        };
+
+        try self.skipToText();
+        if (self.atMarker() and self.input[self.pos] == '.') {
+            self.pos += 3;
+            try self.skipToText();
         }
+        if (self.atMarker()) return self.fail("more than one document");
+        if (!self.atEnd()) return self.fail("text after the end of the document");
+        return value;
     }
 
-    fn skipWhitespaceAndComments(self: *Parser) void {
-        while (!self.isAtEnd()) {
-            if (self.peek() == ' ' or self.peek() == '\t' or self.peek() == '\n' or self.peek() == '\r') {
-                self.advance(1);
-            } else if (self.peek() == '#') {
-                self.skipToNextLine();
-            } else {
-                break;
+    fn enter(self: *Parser) Error!void {
+        if (self.depth == max_depth) return self.fail("too many levels of nesting");
+        self.depth += 1;
+    }
+
+    /// Parse the node that starts at the current text, or null if the text is
+    /// indented by less than `min` and belongs to a node around it.
+    fn parseBlockNode(self: *Parser, min: usize) Error!Value {
+        if (self.atEnd() or self.atMarker() or self.column() < min) return .null;
+        if (self.atSequenceEntry()) return self.parseBlockSequence();
+        if (try self.isAtKey()) return self.parseBlockMapping();
+        return self.parseInline(min);
+    }
+
+    fn atSequenceEntry(self: *const Parser) bool {
+        return !self.atEnd() and self.input[self.pos] == '-' and chars.endsWordAt(self.input, self.pos + 1);
+    }
+
+    /// Whether a mapping key is at the current position.
+    fn isAtKey(self: *Parser) Error!bool {
+        var ahead = self.*;
+        const c = self.input[self.pos];
+        if (c == '?' and chars.endsWordAt(self.input, self.pos + 1)) return self.fail("a key with '?'");
+        if (c == '[' or c == '{') return false;
+        _ = ahead.parseScalarText(false) catch return false;
+        ahead.skipBlanks();
+        return ahead.atValueIndicator();
+    }
+
+    fn atValueIndicator(self: *const Parser) bool {
+        return !self.atEnd() and self.input[self.pos] == ':' and chars.endsWordAt(self.input, self.pos + 1);
+    }
+
+    fn parseBlockSequence(self: *Parser) Error!Value {
+        try self.enter();
+        const indent = self.column();
+        var items: []const Value = &.{};
+        while (self.atSequenceEntry() and self.column() == indent) {
+            self.pos += 1;
+            const after = self.pos;
+            self.skipLineEnd();
+            const value = value: {
+                if (self.atLineEnd()) {
+                    try self.skipToText();
+                    break :value try self.parseBlockNode(indent + 1);
+                }
+                // Behind a tab, the column of a collection is not certain.
+                const has_tab = std.mem.indexOfScalar(u8, self.input[after..self.pos], '\t') != null;
+                break :value if (has_tab) try self.parseInline(indent + 1) else try self.parseBlockNode(indent + 1);
+            };
+            items = items ++ [1]Value{value};
+            try self.finishEntry(indent);
+        }
+        self.depth -= 1;
+        return .{ .seq = items };
+    }
+
+    fn parseBlockMapping(self: *Parser) Error!Value {
+        try self.enter();
+        const indent = self.column();
+        var pairs: []const Value.KVPair = &.{};
+        var keys: []const Key = &.{};
+        while (!self.atEnd() and !self.atMarker() and self.column() == indent) {
+            if (self.atSequenceEntry()) break;
+            if (!try self.isAtKey()) return self.fail("expected a key with ':'");
+            const key_start = self.pos;
+            const key = try self.parseKey(keys, false);
+            keys = keys ++ [1]Key{key};
+            self.skipBlanks();
+            try self.checkKeyLength(key_start);
+            self.pos += 1; // the ':'
+            self.skipLineEnd();
+            const value = value: {
+                if (!self.atLineEnd()) break :value try self.parseInline(indent + 1);
+                try self.skipToText();
+                // A sequence can have the indentation of its key.
+                const min = if (self.atSequenceEntry()) indent else indent + 1;
+                break :value try self.parseBlockNode(min);
+            };
+            pairs = pairs ++ [1]Value.KVPair{.{ .key = key.text, .value = value }};
+            try self.finishEntry(indent);
+        }
+        self.depth -= 1;
+        return .{ .map = pairs };
+    }
+
+    /// Move to the text after an entry of a block collection.
+    fn finishEntry(self: *Parser, indent: usize) Error!void {
+        try self.skipToText();
+        if (self.atEnd() or self.atMarker()) return;
+        if (self.column() > indent) return self.fail("text that is indented too far, or a scalar over several lines");
+    }
+
+    /// Parse a scalar or flow collection and the end of its line. A line of a
+    /// flow collection can start with a tab after `min` spaces.
+    fn parseInline(self: *Parser, min: usize) Error!Value {
+        if (self.atSequenceEntry()) return self.fail("a sequence cannot start here");
+        const value = try self.parseFlowNode(min, false);
+        self.skipLineEnd();
+        if (self.atLineEnd()) return value;
+        return self.fail(if (self.input[self.pos] == ':') "a mapping cannot start here" else "text after the end of a value");
+    }
+
+    fn parseFlowNode(self: *Parser, min: usize, in_flow: bool) Error!Value {
+        return switch (self.input[self.pos]) {
+            '[' => self.parseFlowSequence(min),
+            '{' => self.parseFlowMapping(min),
+            '"', '\'' => .{ .str = try self.parseScalarText(in_flow) },
+            else => plainValue(try self.parseScalarText(in_flow)),
+        };
+    }
+
+    /// Move to the next text in a flow collection.
+    fn skipInFlow(self: *Parser, min: usize) Error!u8 {
+        while (true) {
+            self.skipLineEnd();
+            if (self.atEnd() or self.atMarker()) return self.fail("a flow collection without an end");
+            if (!chars.isBreak(self.input[self.pos])) break;
+            self.skipBreak();
+        }
+        const line = self.input[self.line_start..self.pos];
+        const c = self.input[self.pos];
+        const only_blanks = std.mem.indexOfNone(u8, line, " \t") == null;
+        if (only_blanks and c != ']' and c != '}') {
+            const spaces = std.mem.indexOfNone(u8, line, " ") orelse line.len;
+            if (spaces < min and spaces < line.len) return self.fail("a tab in the indentation");
+        }
+        return c;
+    }
+
+    fn parseFlowSequence(self: *Parser, min: usize) Error!Value {
+        try self.enter();
+        self.pos += 1;
+        var items: []const Value = &.{};
+        while (try self.skipInFlow(min) != ']') {
+            items = items ++ [1]Value{try self.parseFlowNode(min, true)};
+            const c = try self.skipInFlow(min);
+            if (c == ']') break;
+            if (c != ',') return self.fail("expected ',' or ']'");
+            self.pos += 1;
+        }
+        self.pos += 1;
+        self.depth -= 1;
+        return .{ .seq = items };
+    }
+
+    fn parseFlowMapping(self: *Parser, min: usize) Error!Value {
+        try self.enter();
+        self.pos += 1;
+        var pairs: []const Value.KVPair = &.{};
+        var keys: []const Key = &.{};
+        while (try self.skipInFlow(min) != '}') {
+            const key_line = self.line;
+            const quoted = self.input[self.pos] == '"' or self.input[self.pos] == '\'';
+            const key_start = self.pos;
+            const key = try self.parseKey(keys, true);
+            keys = keys ++ [1]Key{key};
+            var value: Value = .null;
+            var c = try self.skipInFlow(min);
+            if (c == ':') {
+                if (self.line != key_line) return self.fail("a ':' on another line than its key");
+                try self.checkKeyLength(key_start);
+                // `"a":1` needs no white space, but the plain `a:1` is a scalar.
+                const after = self.pos + 1;
+                const ends = chars.endsWordAt(self.input, after) or chars.isFlowIndicator(self.input[after]);
+                if (!ends and !quoted) return self.fail("expected white space after ':'");
+                self.pos = after;
+                c = try self.skipInFlow(min);
+                if (c != ',' and c != '}') {
+                    value = try self.parseFlowNode(min, true);
+                    c = try self.skipInFlow(min);
+                }
             }
+            pairs = pairs ++ [1]Value.KVPair{.{ .key = key.text, .value = value }};
+            if (c == '}') break;
+            if (c != ',') return self.fail("expected ',' or '}'");
+            self.pos += 1;
+        }
+        self.pos += 1;
+        self.depth -= 1;
+        return .{ .map = pairs };
+    }
+
+    /// Parse a key that is not among `keys`.
+    fn parseKey(self: *Parser, keys: []const Key, in_flow: bool) Error!Key {
+        const quoted = self.input[self.pos] == '"' or self.input[self.pos] == '\'';
+        const text = try self.parseScalarText(in_flow);
+        const key = Key{ .text = text, .typed = if (quoted) null else resolver.resolvePlain(.core, text) };
+        for (keys) |other| {
+            if (key.isSame(other)) return self.fail("a key that occurs twice");
+        }
+        return key;
+    }
+
+    /// Check the key from `start` to the `:` at the current position.
+    fn checkKeyLength(self: *Parser, start: usize) Error!void {
+        if (self.pos - start <= chars.max_key_chars) return;
+        const count = std.unicode.utf8CountCodepoints(self.input[start..self.pos]) catch return self.fail("text that is not UTF-8");
+        if (count > chars.max_key_chars) return self.fail("a key of more than 1024 characters");
+    }
+
+    /// Parse a scalar on one line, without its type.
+    fn parseScalarText(self: *Parser, in_flow: bool) Error![]const u8 {
+        const start = self.pos;
+        switch (self.input[start]) {
+            '"' => return self.parseDoubleQuoted(),
+            '\'' => return self.parseSingleQuoted(),
+            '&', '*' => return self.fail("an anchor or alias"),
+            '!' => return self.fail("a tag"),
+            '|', '>' => return self.fail("a block scalar"),
+            '%' => return self.fail("a directive"),
+            else => {},
+        }
+        if (!chars.canStartPlain(self.input, start, in_flow)) return self.fail("a character that cannot start a value");
+        self.pos = chars.plainTextEnd(self.input, start, in_flow);
+        return self.input[start..self.pos];
+    }
+
+    fn parseSingleQuoted(self: *Parser) Error![]const u8 {
+        var text: []const u8 = "";
+        while (true) {
+            self.pos += 1; // the opening quote, or the first of two
+            const start = self.pos;
+            while (!self.atLineEnd() and self.input[self.pos] != '\'') self.pos += 1;
+            if (self.atLineEnd()) return self.fail("a quoted scalar without an end on its line");
+            text = text ++ self.input[start..self.pos];
+            self.pos += 1;
+            if (self.atEnd() or self.input[self.pos] != '\'') return text;
+            text = text ++ "'";
         }
     }
 
-    fn currentIndent(self: *Parser) usize {
-        // Find start of current line
-        var line_start = self.pos;
-        while (line_start > 0 and self.input[line_start - 1] != '\n') {
-            line_start -= 1;
+    fn parseDoubleQuoted(self: *Parser) Error![]const u8 {
+        var text: []const u8 = "";
+        self.pos += 1;
+        while (true) {
+            const start = self.pos;
+            while (!self.atLineEnd() and self.input[self.pos] != '"' and self.input[self.pos] != '\\') self.pos += 1;
+            if (self.atLineEnd()) return self.fail("a quoted scalar without an end on its line");
+            text = text ++ self.input[start..self.pos];
+            self.pos += 1;
+            if (self.input[self.pos - 1] == '"') return text;
+            if (self.atLineEnd()) return self.fail("a quoted scalar without an end on its line");
+            text = text ++ (chars.simpleEscape(self.input[self.pos]) orelse escaped: {
+                const digits = chars.escapeDigits(self.input[self.pos]) orelse return self.fail("an unknown escape");
+                const code_point = chars.hexDigits(self.input, self.pos + 1, digits) orelse return self.fail("an unknown escape");
+                if (!std.unicode.utf8ValidCodepoint(code_point)) return self.fail("an escape that is no character");
+                self.pos += digits;
+                break :escaped std.unicode.utf8EncodeComptime(code_point);
+            });
+            self.pos += 1;
         }
-
-        // Count leading spaces
-        var indent: usize = 0;
-        var i = line_start;
-        while (i < self.input.len and self.input[i] == ' ') {
-            indent += 1;
-            i += 1;
-        }
-
-        return indent;
-    }
-
-    fn isAlphanumeric(self: *Parser, c: u8) bool {
-        _ = self;
-        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
     }
 };
+
+/// The value of a plain scalar under the core schema. A float or an integer
+/// that does not fit an i64 has no type here and keeps its text.
+fn plainValue(text: []const u8) Value {
+    if (resolver.isNull(text)) return .null;
+    if (resolver.parseBool(text)) |b| return .{ .bool = b };
+    if (integer.parse(.core, text)) |literal| {
+        if (literal.toI64()) |v| return .{ .int = v };
+    }
+    return .{ .str = text };
+}

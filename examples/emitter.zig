@@ -10,8 +10,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     // Parse a YAML document
@@ -34,13 +34,13 @@ pub fn main() !void {
     std.debug.print("Input:\n{s}\n\n", .{input});
 
     // Parse and resolve
-    var docs = try yaml.loadAll(allocator, input, .{});
+    const docs = try yaml.loadAll(allocator, input, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
     }
 
-    var values = try allocator.alloc(yaml.Value, docs.len);
+    const values = try allocator.alloc(yaml.Value, docs.len);
     defer {
         for (values) |*v| yaml.freeValue(allocator, v);
         allocator.free(values);
@@ -115,13 +115,13 @@ fn emitSpecialValues(allocator: std.mem.Allocator) !void {
         \\  special_chars: "hello\nworld"
     ;
 
-    var docs = try yaml.loadAll(allocator, special_yaml, .{});
+    const docs = try yaml.loadAll(allocator, special_yaml, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
     }
 
-    var values = try allocator.alloc(yaml.Value, docs.len);
+    const values = try allocator.alloc(yaml.Value, docs.len);
     defer {
         for (values) |*v| yaml.freeValue(allocator, v);
         allocator.free(values);
@@ -147,14 +147,14 @@ fn demonstrateRoundTrip(allocator: std.mem.Allocator) !void {
     std.debug.print("Original:\n{s}\n", .{original});
 
     // Parse
-    var docs = try yaml.loadAll(allocator, original, .{});
+    const docs = try yaml.loadAll(allocator, original, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
     }
 
     // Resolve
-    var values = try allocator.alloc(yaml.Value, docs.len);
+    const values = try allocator.alloc(yaml.Value, docs.len);
     defer {
         for (values) |*v| yaml.freeValue(allocator, v);
         allocator.free(values);
@@ -174,7 +174,7 @@ fn demonstrateRoundTrip(allocator: std.mem.Allocator) !void {
     std.debug.print("Emitted:\n{s}\n", .{emitted});
 
     // Parse again to verify
-    var docs2 = try yaml.loadAll(allocator, emitted, .{});
+    const docs2 = try yaml.loadAll(allocator, emitted, .{});
     defer {
         for (docs2) |*d| d.deinit();
         allocator.free(docs2);

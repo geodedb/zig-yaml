@@ -129,6 +129,17 @@ test:
   needs:
     - build
 
+# The same without the thread pool dependency (ENG-8265)
+test-no-thread-pool:
+  stage: test
+  image: debian:bookworm-slim
+  before_script:
+    - *install-zig
+  script:
+    - zig build check test -Dthread-pool=false --summary all
+  needs:
+    - build
+
 # Release optimization tests
 test-release-safe:
   stage: test

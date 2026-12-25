@@ -6,6 +6,9 @@
 
 const std = @import("std");
 const resolver = @import("resolver.zig");
+const float_text = @import("float_text.zig");
+const integer = @import("integer.zig");
+const chars = @import("chars.zig");
 
 pub const Value = resolver.Value;
 
@@ -20,10 +23,18 @@ pub const JsonError = error{
     OutOfMemory,
     /// NaN and Infinity cannot be represented in JSON
     InvalidFloat,
+    /// The text of a `big_int` is not `-?(0|[1-9][0-9]*)`. Values from
+    /// `resolveToValue` always are.
+    InvalidInteger,
+    /// A string is not valid UTF-8. Values from `resolveToValue` always are.
+    InvalidUtf8,
     /// A non-scalar (sequence/mapping) or non-finite map key cannot be
     /// represented as a JSON object key. Returned instead of silently
     /// collapsing distinct complex keys onto one placeholder key.
     UnsupportedKey,
+    /// Two keys of a mapping have the same text in JSON, where every key is a
+    /// string: `1` and `"1"`, `null` and `"null"`, or `0x1` and `1`.
+    DuplicateKey,
 };
 
 /// Convert a YAML value to JSON string
@@ -68,6 +79,23 @@ pub fn toJsonArray(allocator: std.mem.Allocator, values: []const Value, options:
     return try writer.toOwnedSlice();
 }
 
+/// A key as written to the output, by position because the output can move.
+const KeyRange = struct { start: usize, end: usize };
+
+const KeyContext = struct {
+    output: []const u8,
+
+    pub fn hash(self: KeyContext, key: KeyRange) u64 {
+        return std.hash_map.hashString(self.output[key.start..key.end]);
+    }
+
+    pub fn eql(self: KeyContext, a: KeyRange, b: KeyRange) bool {
+        return std.mem.eql(u8, self.output[a.start..a.end], self.output[b.start..b.end]);
+    }
+};
+
+const WrittenKeys = std.HashMapUnmanaged(KeyRange, void, KeyContext, std.hash_map.default_max_load_percentage);
+
 const JsonWriter = struct {
     allocator: std.mem.Allocator,
     output: std.ArrayList(u8),
@@ -96,7 +124,7 @@ const JsonWriter = struct {
             .null => try self.writeRaw("null"),
             .bool => |b| try self.writeRaw(if (b) "true" else "false"),
             .int => |i| try self.writeInt(i),
-            .big_int => |s| try self.writeRaw(s),
+            .big_int => |s| try self.writeBigInt(s),
             .float => |f| try self.writeFloat(f),
             .inf_pos, .inf_neg, .nan => return error.InvalidFloat,
             .str => |s| try self.writeString(s),
@@ -115,15 +143,27 @@ const JsonWriter = struct {
         try self.output.appendSlice(self.allocator, formatted);
     }
 
+    /// The text could otherwise bring members of its own into the output.
+    fn writeBigInt(self: *JsonWriter, text: []const u8) !void {
+        try self.writeRaw(integer.canonical(text) orelse return error.InvalidInteger);
+    }
+
     fn writeFloat(self: *JsonWriter, f: f64) !void {
-        var buf: [32]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return error.OutOfMemory;
-        try self.output.appendSlice(self.allocator, formatted);
+        if (!std.math.isFinite(f)) return error.InvalidFloat;
+        var buf: [float_text.max_len]u8 = undefined;
+        try self.output.appendSlice(self.allocator, float_text.format(&buf, f));
     }
 
     fn writeString(self: *JsonWriter, s: []const u8) !void {
+        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         try self.output.append(self.allocator, '"');
-        for (s) |c| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const end = chars.verbatimEnd(s, i);
+            if (end > i) try self.output.appendSlice(self.allocator, s[i..end]);
+            if (end == s.len) break;
+            i = end;
+            const c = s[i];
             switch (c) {
                 '"' => try self.output.appendSlice(self.allocator, "\\\""),
                 '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
@@ -138,6 +178,9 @@ const JsonWriter = struct {
                         var buf: [6]u8 = undefined;
                         _ = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
                         try self.output.appendSlice(self.allocator, &buf);
+                    } else if (chars.escapeAt(s, i)) |escape| {
+                        try self.output.appendSlice(self.allocator, &escape.text);
+                        i += escape.len - 1;
                     } else {
                         try self.output.append(self.allocator, c);
                     }
@@ -184,6 +227,9 @@ const JsonWriter = struct {
         }
         self.depth += 1;
 
+        var written_keys: WrittenKeys = .empty;
+        defer written_keys.deinit(self.allocator);
+
         for (items, 0..) |kv, i| {
             if (i > 0) {
                 try self.output.append(self.allocator, ',');
@@ -196,7 +242,11 @@ const JsonWriter = struct {
             }
 
             // JSON keys must be strings
+            const key_start = self.output.items.len;
             try self.writeKeyAsString(kv.k);
+            const key = KeyRange{ .start = key_start, .end = self.output.items.len };
+            const seen = try written_keys.getOrPutContext(self.allocator, key, .{ .output = self.output.items });
+            if (seen.found_existing) return error.DuplicateKey;
             try self.output.append(self.allocator, ':');
             if (self.options.pretty) {
                 try self.output.append(self.allocator, ' ');
@@ -224,12 +274,17 @@ const JsonWriter = struct {
             .bool => |b| try self.writeString(if (b) "true" else "false"),
             .null => try self.writeString("null"),
             .float => |f| {
+                if (!std.math.isFinite(f)) return error.UnsupportedKey;
                 try self.output.append(self.allocator, '"');
                 try self.writeFloat(f);
                 try self.output.append(self.allocator, '"');
             },
             // A big integer is still a scalar with a unique textual form.
-            .big_int => |s| try self.writeString(s),
+            .big_int => |s| {
+                try self.output.append(self.allocator, '"');
+                try self.writeBigInt(s);
+                try self.output.append(self.allocator, '"');
+            },
             // Sequence/mapping keys and non-finite floats have no faithful JSON
             // key representation; refuse rather than collide distinct keys.
             else => return error.UnsupportedKey,

@@ -103,7 +103,8 @@ test "T4: canonical emitter output" {
 
     // Parse T1 input
     const input = "---\na: 1\nb: true\nc: null\nd: [x, y]\n";
-    const expected = "---\na: 1\nb: true\nc: null\nd:\n  - x\n  - y\n...\n";
+    // "y" is quoted: a YAML 1.1 reader takes a plain `y` for a boolean (ENG-8166).
+    const expected = "---\na: 1\nb: true\nc: null\nd:\n  - x\n  - \"y\"\n...\n";
 
     const docs = try yaml.loadAll(allocator, input, .{});
     defer {
@@ -1264,17 +1265,13 @@ test "GAP-0013: dumpAll inlines aliases (documented behavior)" {
 // Quality follow-ups (QUAL-0021 leading-break, QUAL-0023 i64::MIN)
 // ============================================================================
 
-test "QUAL-0021: quoted scalar with leading line break has no spurious space" {
+test "QUAL-0021: a line break at the start of a quoted scalar is folded" {
+    // YAML 1.2.2, example 6.8: the first line counts although it is empty.
     const allocator = std.testing.allocator;
-    {
-        var v = try resolveScalar(allocator, "key: \"\n  foo\"\n", .{});
+    for ([_][]const u8{ "key: \"\n  foo\"\n", "key: '\n  foo'\n" }) |input| {
+        var v = try resolveScalar(allocator, input, .{});
         defer yaml.freeValue(allocator, &v);
-        try std.testing.expectEqualStrings("foo", v.map[0].v.str);
-    }
-    {
-        var v = try resolveScalar(allocator, "key: '\n  foo'\n", .{});
-        defer yaml.freeValue(allocator, &v);
-        try std.testing.expectEqualStrings("foo", v.map[0].v.str);
+        try std.testing.expectEqualStrings(" foo", v.map[0].v.str);
     }
 }
 

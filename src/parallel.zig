@@ -35,7 +35,69 @@ pub fn deinitPool() void {
 
 const MAX_CHUNKS = 64;
 
-/// Process array items in parallel
+/// Cuts `len` items into at most MAX_CHUNKS chunks, of which only the last one
+/// can have fewer than `size` items. None is empty.
+const Split = struct {
+    len: usize,
+    size: usize,
+    count: usize,
+
+    fn init(len: usize, min_size: usize) Split {
+        const size = @max(min_size, std.math.divCeil(usize, len, MAX_CHUNKS) catch unreachable);
+        const split: Split = .{
+            .len = len,
+            .size = size,
+            .count = std.math.divCeil(usize, len, size) catch unreachable,
+        };
+        std.debug.assert(split.count <= MAX_CHUNKS and split.end(split.count - 1) == len);
+        return split;
+    }
+
+    fn start(self: Split, i: usize) usize {
+        return i * self.size;
+    }
+
+    fn end(self: Split, i: usize) usize {
+        return @min(self.start(i) + self.size, self.len);
+    }
+};
+
+/// Call `process` of every chunk, in the pool and on this thread, and wait until
+/// all are done.
+fn runChunks(comptime Chunk: type, chunks: []Chunk) void {
+    const Task = struct {
+        chunk: *Chunk,
+        is_done: bool = false,
+
+        fn run(ctx: *anyopaque, _: *tp.TaskContext) void {
+            const task: *@This() = @ptrCast(@alignCast(ctx));
+            task.chunk.process();
+            task.is_done = true;
+        }
+    };
+    var tasks: [MAX_CHUNKS]Task = undefined;
+    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
+    for (chunks, tasks[0..chunks.len], batch[0..chunks.len]) |*chunk, *task, *entry| {
+        task.* = .{ .chunk = chunk };
+        entry.* = .{ .task_fn = &Task.run, .ctx = @ptrCast(task) };
+    }
+
+    // Not from pool.waitGroup(), which needs a pool that is not shut down.
+    var wg: tp.WaitGroup = .{};
+    // A full pool takes only the first tasks, without an error. With an error it
+    // has taken none.
+    const submitted = if (getPool().submitBatch(batch[0..chunks.len], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
+    for (chunks[submitted..]) |*chunk| chunk.process();
+    wg.wait();
+    // A shutdown of the pool can cancel tasks, which also ends the wait.
+    for (tasks[0..submitted]) |task| if (!task.is_done) task.chunk.process();
+}
+
+/// Set each item of `results` to `mapFn` of the item of `items` at the same
+/// place. `results` needs the length of `items`.
+///
+/// `mapFn` runs on several threads at once, and cannot use the functions of this
+/// file itself: it would wait for the pool on a thread of the pool.
 pub fn parallelMapArray(
     comptime T: type,
     comptime R: type,
@@ -45,45 +107,39 @@ pub fn parallelMapArray(
 ) void {
     std.debug.assert(items.len == results.len);
 
-    const THRESHOLD = 32;
-    if (items.len < THRESHOLD) {
-        for (items, 0..) |item, i| results[i] = mapFn(item);
-        return;
-    }
-
     const Chunk = struct {
         items: []const T,
         results: []R,
 
-        fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
-            for (self.items, 0..) |item, i| self.results[i] = mapFn(item);
+        fn process(self: *@This()) void {
+            for (self.items, self.results) |item, *result| result.* = mapFn(item);
         }
     };
 
-    const pool = getPool();
-    const chunk_size = @max(THRESHOLD, items.len / MAX_CHUNKS);
-    var chunks: [MAX_CHUNKS]Chunk = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-    var n: usize = 0;
-    var idx: usize = 0;
-    while (idx < items.len and n < MAX_CHUNKS) {
-        const end = @min(idx + chunk_size, items.len);
-        chunks[n] = .{ .items = items[idx..end], .results = results[idx..end] };
-        batch[n] = .{ .task_fn = &Chunk.run, .ctx = @ptrCast(&chunks[n]) };
-        n += 1;
-        idx = end;
+    const THRESHOLD = 32;
+    if (items.len < THRESHOLD) {
+        var all: Chunk = .{ .items = items, .results = results };
+        return all.process();
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (items, 0..) |item, i| results[i] = mapFn(item);
-        return;
+    const split = Split.init(items.len, THRESHOLD);
+    var chunks: [MAX_CHUNKS]Chunk = undefined;
+    for (chunks[0..split.count], 0..) |*chunk, i| chunk.* = .{
+        .items = items[split.start(i)..split.end(i)],
+        .results = results[split.start(i)..split.end(i)],
     };
-    wg.wait();
+    runChunks(Chunk, chunks[0..split.count]);
 }
 
-/// Parallel reduce
+/// Combine `initial` and all items of `data` in their order, as
+/// `reduceFn(reduceFn(initial, data[0]), data[1])` and so on. `initial` counts
+/// once.
+///
+/// `reduceFn` has to be associative, because it also combines the results of
+/// neighbouring parts: `T` is the type of an item and of a result. It need not be
+/// commutative. A sum of floats can differ in its last digits from the one of a
+/// loop. As in `parallelMapArray`, `reduceFn` cannot use the functions of this
+/// file.
 pub fn parallelReduce(
     comptime T: type,
     data: []const T,
@@ -97,43 +153,27 @@ pub fn parallelReduce(
         return acc;
     }
 
-    const ReduceChunk = struct {
+    const Chunk = struct {
         data: []const T,
-        initial: T,
         result: T,
 
-        fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
-            var acc = self.initial;
-            for (self.data) |v| acc = reduceFn(acc, v);
+        fn process(self: *@This()) void {
+            var acc = self.data[0];
+            for (self.data[1..]) |v| acc = reduceFn(acc, v);
             self.result = acc;
         }
     };
 
-    const pool = getPool();
-    const chunk_size = @max(THRESHOLD, data.len / MAX_CHUNKS);
-    var chunks: [MAX_CHUNKS]ReduceChunk = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
-    var n: usize = 0;
-    var idx: usize = 0;
-    while (idx < data.len and n < MAX_CHUNKS) {
-        const end = @min(idx + chunk_size, data.len);
-        chunks[n] = .{ .data = data[idx..end], .initial = initial, .result = initial };
-        batch[n] = .{ .task_fn = &ReduceChunk.run, .ctx = @ptrCast(&chunks[n]) };
-        n += 1;
-        idx = end;
-    }
-
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        var acc = initial;
-        for (data) |v| acc = reduceFn(acc, v);
-        return acc;
+    const split = Split.init(data.len, THRESHOLD);
+    var chunks: [MAX_CHUNKS]Chunk = undefined;
+    for (chunks[0..split.count], 0..) |*chunk, i| chunk.* = .{
+        .data = data[split.start(i)..split.end(i)],
+        .result = undefined,
     };
-    wg.wait();
+    runChunks(Chunk, chunks[0..split.count]);
 
     var acc = initial;
-    for (chunks[0..n]) |chunk| acc = reduceFn(acc, chunk.result);
+    for (chunks[0..split.count]) |chunk| acc = reduceFn(acc, chunk.result);
     return acc;
 }
 

@@ -10,8 +10,8 @@ const std = @import("std");
 const yaml = @import("yaml");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer if (gpa.deinit() == .leak) @panic("memory leak");
     const allocator = gpa.allocator();
 
     std.debug.print("=== YAML Validation Example ===\n\n", .{});
@@ -74,7 +74,7 @@ fn simpleValidation(allocator: std.mem.Allocator) !void {
     };
 
     for (test_cases) |tc| {
-        var docs = try yaml.loadAll(allocator, tc.input, .{});
+        const docs = try yaml.loadAll(allocator, tc.input, .{});
         defer {
             for (docs) |*d| d.deinit();
             allocator.free(docs);
@@ -89,8 +89,8 @@ fn simpleValidation(allocator: std.mem.Allocator) !void {
 
             const status = if (result.valid) "PASS" else "FAIL";
             const expected_str = if (tc.expected) "PASS" else "FAIL";
-            const match = if (result.valid == tc.expected) "OK" else "MISMATCH";
-            std.debug.print("  {s}: {s} (expected {s}) [{s}]\n", .{ tc.name, status, expected_str, match });
+            std.debug.print("  {s}: {s} (expected {s})\n", .{ tc.name, status, expected_str });
+            if (result.valid != tc.expected) return error.UnexpectedResult;
         }
     }
 
@@ -109,7 +109,7 @@ fn complexValidation(allocator: std.mem.Allocator) !void {
         \\  pool_size: 10
     ;
 
-    var docs = try yaml.loadAll(allocator, config_yaml, .{});
+    const docs = try yaml.loadAll(allocator, config_yaml, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
@@ -162,7 +162,7 @@ fn validationWithErrors(allocator: std.mem.Allocator) !void {
         \\  pool_size: not_a_number
     ;
 
-    var docs = try yaml.loadAll(allocator, invalid_yaml, .{});
+    const docs = try yaml.loadAll(allocator, invalid_yaml, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);

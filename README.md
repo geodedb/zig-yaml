@@ -7,22 +7,24 @@ A complete YAML 1.2.2 parser and emitter library for Zig.
 | Aspect | Info |
 |--------|------|
 | API Stability | Beta |
-| Zig Version | 0.15.1+ |
+| Zig Version | 0.16.0+ |
 | Platforms | Linux, macOS, Windows |
 
 ## Features
 
 - Broad YAML 1.2.2 support: block/flow collections, anchors & aliases (with
   cycle detection), tags, multi-document streams, block scalars, and the
-  failsafe/json/core/yaml11 schemas. Conformance against the official
-  yaml-test-suite is wired into CI (`zig build test-suite`) and is being driven
-  toward full coverage; see `docs/GAP_ANALYSIS.md` for the tracked exceptions.
+  failsafe/json/core/yaml11 schemas. The official yaml-test-suite is wired into
+  CI (`zig build test-suite`): 403 of its 406 cases pass. The other three are
+  invalid documents that are read on purpose, as libyaml does: lines of flow
+  collections and quoted scalars that are not indented.
 - Streaming event-based parser (O(n) complexity)
 - Document graph representation with anchor/alias preservation at the graph
   layer (note: `resolveToValue` → `dumpAll` expands/inlines aliases)
 - Schema-based value resolution (failsafe, json, core, yaml11)
 - Canonical emitter with deterministic output
-- Zero external dependencies (stdlib only)
+- No external dependencies but the thread pool behind `yaml.parallel`, which can
+  be left out
 - Resource limits for safety against DoS attacks (bounded depth, node count,
   alias expansion, scalar and input size)
 
@@ -49,6 +51,11 @@ const yaml = b.dependency("yaml", .{
 exe.root_module.addImport("yaml", yaml.module("yaml"));
 ```
 
+Parsing and writing do not need the thread pool. Leave it out with
+`.@"thread-pool" = false` next to `.optimize`, or with `-Dthread-pool=false` when
+building this package. Using `yaml.parallel` is then a compile error, and Zig
+does not download the thread pool.
+
 ## Quick Start
 
 ```zig
@@ -56,7 +63,7 @@ const yaml = @import("yaml");
 const std = @import("std");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -71,7 +78,7 @@ pub fn main() !void {
     ;
 
     // Load documents
-    var docs = try yaml.loadAll(allocator, input, .{});
+    const docs = try yaml.loadAll(allocator, input, .{});
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
@@ -80,6 +87,7 @@ pub fn main() !void {
     // Resolve to values
     for (docs) |*doc| {
         const value = try yaml.resolveToValue(allocator, doc, .{});
+        defer yaml.freeValue(allocator, &value);
         // Use value...
     }
 }
@@ -168,6 +176,9 @@ zig build test-unit
 
 # Run acceptance tests only
 zig build test-accept
+
+# Build and run the programs in examples/ (also a part of `zig build test`)
+zig build examples
 ```
 
 ## Design Rationale

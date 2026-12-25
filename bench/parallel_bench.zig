@@ -3,8 +3,25 @@
 const std = @import("std");
 const parallel = @import("parallel");
 
-const WARMUP_RUNS = 3;
 const BENCH_RUNS = 5;
+
+/// Monotonic stopwatch, as in tests/benchmarks.zig.
+const Timer = struct {
+    start_ns: i96,
+
+    fn start() Timer {
+        return .{ .start_ns = now() };
+    }
+
+    fn read(self: Timer) u64 {
+        return @intCast(@max(now() - self.start_ns, 0));
+    }
+
+    fn now() i96 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return std.Io.Clock.awake.now(io).nanoseconds;
+    }
+};
 
 const BenchResult = struct {
     seq_ns: u64,
@@ -45,7 +62,7 @@ fn benchParallelMapArray(allocator: std.mem.Allocator, size: usize) !BenchResult
     // Sequential
     var seq_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        const timer = Timer.start();
         for (items, 0..) |item, i| results_seq[i] = double(item);
         seq_total += timer.read();
         std.mem.doNotOptimizeAway(results_seq.ptr);
@@ -54,7 +71,7 @@ fn benchParallelMapArray(allocator: std.mem.Allocator, size: usize) !BenchResult
     // Parallel
     var par_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        const timer = Timer.start();
         parallel.parallelMapArray(i64, i64, items, results_par, double);
         par_total += timer.read();
         std.mem.doNotOptimizeAway(results_par.ptr);
@@ -72,7 +89,7 @@ fn benchParallelReduce(allocator: std.mem.Allocator, size: usize) !BenchResult {
     // Sequential
     var seq_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        const timer = Timer.start();
         var acc: i64 = 0;
         for (data) |v| acc = add(acc, v);
         seq_total += timer.read();
@@ -82,7 +99,7 @@ fn benchParallelReduce(allocator: std.mem.Allocator, size: usize) !BenchResult {
     // Parallel
     var par_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        const timer = Timer.start();
         const result = parallel.parallelReduce(i64, data, 0, add);
         par_total += timer.read();
         std.mem.doNotOptimizeAway(&result);
@@ -105,7 +122,7 @@ fn printBenchResult(name: []const u8, size: usize, result: BenchResult) void {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -114,7 +131,7 @@ pub fn main() !void {
     std.debug.print("      YAML Library - Thread Pool Parallel Operations Benchmark\n", .{});
     std.debug.print("========================================================================\n", .{});
     std.debug.print("\n", .{});
-    std.debug.print("Warmup: {d} runs, Benchmark: {d} runs (averaged)\n", .{ WARMUP_RUNS, BENCH_RUNS });
+    std.debug.print("Benchmark: {d} runs (averaged)\n", .{BENCH_RUNS});
     std.debug.print("Legend: [FAST] = >1.5x speedup, [OK] = faster, [SLOW] = slower\n\n", .{});
 
     std.debug.print("{s:<15} {s:>10} {s:>12} {s:>12} {s:>10}\n", .{ "Operation", "Size", "Sequential", "Parallel", "Speedup" });

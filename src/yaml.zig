@@ -67,8 +67,12 @@ pub const json_mod = @import("json.zig");
 pub const comptime_mod = @import("comptime.zig");
 pub const err_mod = @import("error.zig");
 
-/// Parallel operations (requires `thread_pool`).
-pub const parallel = @import("parallel.zig");
+/// Parallel operations. A compile error when the package is built with
+/// `-Dthread-pool=false`.
+pub const parallel = if (build_info.thread_pool)
+    @import("parallel.zig")
+else
+    @compileError("yaml.parallel needs the thread pool; build yaml without -Dthread-pool=false");
 
 // ============================================================================
 // Public Types (as specified in API)
@@ -76,7 +80,9 @@ pub const parallel = @import("parallel.zig");
 
 /// YAML schema for value resolution.
 ///
-/// The schema determines how plain scalars are interpreted:
+/// The schema determines how plain scalars are interpreted. Quoted, literal and
+/// folded scalars and scalars tagged `!` are strings in every schema, unless
+/// they have a specific tag such as `!!int`:
 /// - `failsafe`: All scalars are strings (no type inference)
 /// - `json`: JSON-compatible types (null, bool, int, float, string)
 /// - `core`: Full YAML 1.2.2 core schema (default, includes octal/hex/inf/nan)
@@ -103,7 +109,8 @@ pub const ParseOptions = struct {
     /// Whether to reject duplicate keys in mappings (default: true).
     ///
     /// Duplicate detection compares scalar key *content*, so plain and quoted
-    /// spellings of the same key (`a` and "a") are caught. Two limitations:
+    /// spellings of the same string (`a` and "a") are caught, while `1` (an
+    /// integer) and "1" (a string) are different keys. Two limitations:
     /// non-scalar keys (e.g. `[a]` used as a complex key) are not deduplicated,
     /// and scalars that are textually different but resolve to the same value
     /// under the active schema (e.g. `0x1` and `1`, or yaml11 `yes` and `true`)
@@ -443,24 +450,49 @@ fn mapComposerErrorToCode(err: anyerror) ErrorCode {
     };
 }
 
-/// Load all YAML documents from a reader.
-/// Reads all content into memory first, then parses.
+/// Load all YAML documents from the rest of `reader`.
+///
+/// Reads everything into memory first, then parses. Returns
+/// `error.InputTooLarge` for more than `max_bytes` bytes, and
+/// `error.ReadFailed` when the reader fails, also after a part of the input.
+///
+/// For a file, use `file.readerStreaming()`. `file.reader()` believes the size
+/// that the file system gives: it ends there without an error, so files with a
+/// size of 0, such as those in `/proc`, are empty.
+///
 /// The caller owns the returned slice and must call deinit() on each document.
-pub fn loadAllFromReader(a: std.mem.Allocator, reader: anytype, o: ParseOptions) ![]Document {
-    // Read all content into a buffer
-    const content = try reader.readAllAlloc(a, o.max_bytes);
+pub fn loadAllFromReader(a: std.mem.Allocator, reader: *std.Io.Reader, o: ParseOptions) ![]Document {
+    const content = try readAll(a, reader, o.max_bytes);
     defer a.free(content);
 
     return try loadAll(a, content, o);
 }
 
-/// Load all YAML documents from a file.
+/// Load all YAML documents from the file at `path`, which is relative to the
+/// current directory.
+///
+/// Returns `error.InputTooLarge` for a file of more than `max_bytes` bytes, and
+/// the error of the file system when it cannot be read to its end.
 /// The caller owns the returned slice and must call deinit() on each document.
-pub fn loadAllFromFile(a: std.mem.Allocator, path: []const u8, o: ParseOptions) ![]Document {
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
+pub fn loadAllFromFile(a: std.mem.Allocator, io: std.Io, path: []const u8, o: ParseOptions) ![]Document {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
 
-    return try loadAllFromReader(a, file.reader(), o);
+    // A positional reader would end at the size that the file system gives, which
+    // is 0 for files such as those in /proc.
+    var reader = file.readerStreaming(io, &.{});
+    return loadAllFromReader(a, &reader.interface, o) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse err,
+        else => return err,
+    };
+}
+
+fn readAll(a: std.mem.Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
+    // The limit of allocRemaining is the first size that it refuses.
+    return reader.allocRemaining(a, .limited(max_bytes +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.InputTooLarge,
+        else => |e| return e,
+    };
 }
 
 /// Iterator for streaming events from a parser.
@@ -497,18 +529,23 @@ pub fn streamEvents(a: std.mem.Allocator, input: []const u8, o: ParseOptions) !E
     };
 }
 
-/// Create an event iterator from a reader.
-/// Reads all content into memory first, then provides streaming events.
-pub fn streamEventsFromReader(a: std.mem.Allocator, reader: anytype, o: ParseOptions) !struct {
+/// An event iterator with the text that its events refer to.
+pub const OwnedEventIterator = struct {
     iterator: EventIterator,
     buffer: []u8,
 
-    pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *OwnedEventIterator, allocator: std.mem.Allocator) void {
         self.iterator.deinit();
         allocator.free(self.buffer);
     }
-} {
-    const content = try reader.readAllAlloc(a, o.max_bytes);
+};
+
+/// Create an event iterator from the rest of `reader`.
+///
+/// Reads everything into memory first, then provides streaming events. Returns
+/// the same errors as `loadAllFromReader`.
+pub fn streamEventsFromReader(a: std.mem.Allocator, reader: *std.Io.Reader, o: ParseOptions) !OwnedEventIterator {
+    const content = try readAll(a, reader, o.max_bytes);
     errdefer a.free(content);
 
     return .{
@@ -527,6 +564,9 @@ pub const Value = union(enum) {
     null,
     bool: bool,
     int: i64,
+    /// An integer that does not fit an i64, as canonical decimal text
+    /// (`-?[1-9][0-9]*`). `dumpAll` and `toJson` refuse any other text with
+    /// error.InvalidInteger.
     big_int: []const u8,
     float: f64,
     inf_pos,
@@ -556,9 +596,16 @@ pub const Value = union(enum) {
 /// the returned Value is a true tree that `freeValue` owns and releases exactly
 /// once (no shared pointers). Because expansion re-materializes the target, an
 /// anchor referenced N times costs N copies; total expansion is bounded by
-/// `o.max_nodes` (returns error.MaxNodesExceeded) and nesting by `o.max_depth`
-/// (returns error.MaxDepthExceeded), which together defeat alias-amplification
+/// `o.max_nodes` (returns error.MaxNodesExceeded), nesting by `o.max_depth`
+/// (returns error.MaxDepthExceeded) and the scalar text copied for aliases by
+/// the larger of `o.max_bytes` and `o.max_scalar_bytes` (returns
+/// error.MaxExpansionExceeded), which together defeat alias-amplification
 /// (billion-laughs) attacks.
+///
+/// A scalar tagged `!!null`, `!!bool`, `!!int` or `!!float` whose text is no
+/// value of that type returns error.InvalidTaggedScalar. An integer in another
+/// base than 10 that does not fit an i64 returns error.IntegerTooLong when it
+/// has more than 1024 digits.
 pub fn resolveToValue(a: std.mem.Allocator, doc: *const Document, o: ParseOptions) !Value {
     const inner_opts = parser_mod.ParseOptions{
         .schema = convertSchema(o.schema),
@@ -593,7 +640,7 @@ pub const QuoteStyle = emitter_mod.QuoteStyle;
 
 /// Options for YAML emission
 pub const EmitOptions = struct {
-    /// Number of spaces per indentation level
+    /// Number of spaces per indentation level, at least 1
     indent: u8 = 2,
     /// Include document start marker (---)
     doc_start: bool = true,
@@ -633,6 +680,10 @@ pub const EmitOptions = struct {
 ///
 /// ## Returns
 /// Caller-owned YAML string. Free with allocator when done.
+///
+/// ## Errors
+/// `InvalidIndent` for `indent = 0`, and `InvalidUtf8` and `InvalidInteger` for
+/// a string or big integer of the caller that YAML cannot represent.
 pub fn dumpAll(a: std.mem.Allocator, docs: []const Value, o: EmitOptions) ![]u8 {
     // Convert Values to inner format
     var inner_docs = try a.alloc(resolver_mod.Value, docs.len);
@@ -736,6 +787,8 @@ pub const JsonOptions = json_mod.JsonOptions;
 
 /// Convert a resolved YAML value to JSON string.
 /// NaN and Infinity values will return error.InvalidFloat since JSON doesn't support them.
+/// Two keys of a mapping with the same text in JSON, such as `1` and `"1"`,
+/// return error.DuplicateKey.
 pub fn toJson(a: std.mem.Allocator, value: Value, options: JsonOptions) ![]u8 {
     const inner_value = convertValueToInner(value);
     return try json_mod.toJson(a, inner_value, options);
@@ -765,16 +818,13 @@ pub const ComptimeValue = comptime_mod.Value;
 /// This enables embedding YAML configuration directly in the binary.
 ///
 /// ## Supported subset
-/// The comptime parser is intentionally a **subset** of the runtime parser,
-/// sized for embedding small, trusted configuration (`@embedFile`/literals),
-/// not arbitrary untrusted input. It supports block and flow mappings and
-/// sequences, plain and quoted scalars, and nested structures. It does NOT
-/// implement anchors/aliases, tags, multi-document streams, directives, block
-/// scalars (`|`/`>`), or schema-based typing, and it has fixed comptime
-/// capacity limits (block sequence ≤ 256 items, block mapping ≤ 128 keys, flow
-/// collections ≤ 64 entries, nesting ≤ 64) that fail the build with a clear
-/// `@compileError` when exceeded. For anything beyond small embedded config,
-/// use the runtime `loadAll` / `resolveToValue` API.
+/// Block and flow mappings and sequences, and plain and quoted scalars on one
+/// line, with the types of the core schema. Floats, and integers that do not
+/// fit an i64, are strings with their text. Everything else is a compile error:
+/// anchors, aliases, tags, directives, block scalars, scalars over several
+/// lines, keys with `?` or that are collections, `[a: b]`, more than one
+/// document, and more than 64 levels of nesting. For these, use the runtime
+/// `loadAll` / `resolveToValue` API.
 ///
 /// Example:
 /// ```zig
@@ -792,12 +842,12 @@ pub fn comptimeParseField(comptime input: []const u8, comptime field: []const u8
 
 /// Schema builder helpers
 pub const schema = struct {
-    pub const any = ValidationSchema.any;
-    pub const @"null" = ValidationSchema.null;
-    pub const @"bool" = ValidationSchema.bool;
-    pub const int = ValidationSchema.int;
-    pub const float = ValidationSchema.float;
-    pub const str = ValidationSchema.str;
+    pub const any: ValidationSchema = .any;
+    pub const @"null": ValidationSchema = .null;
+    pub const @"bool": ValidationSchema = .bool;
+    pub const int: ValidationSchema = .int;
+    pub const float: ValidationSchema = .float;
+    pub const str: ValidationSchema = .str;
 
     pub fn stringEnum(values: []const []const u8) ValidationSchema {
         return validate_mod.stringEnum(values);
@@ -1024,6 +1074,29 @@ test "yaml: error message formatting" {
     try std.testing.expectEqualStrings("reference to undefined anchor at line 3, column 8: missing_anchor", formatted_ctx);
 }
 
+test "yaml: schema constants can be fields of an object schema" {
+    const fields = [_]ValidationSchema.Field{
+        .{ .name = "a", .schema = &schema.any },
+        .{ .name = "n", .schema = &schema.null },
+        .{ .name = "b", .schema = &schema.bool },
+        .{ .name = "i", .schema = &schema.int },
+        .{ .name = "f", .schema = &schema.float },
+        .{ .name = "s", .schema = &schema.str },
+    };
+    const allocator = std.testing.allocator;
+    const docs = try loadAll(allocator, "{a: [], n: ~, b: true, i: 1, f: 1.5, s: 2}", .{});
+    defer {
+        for (docs) |*d| d.deinit();
+        allocator.free(docs);
+    }
+    const value = try resolveToValue(allocator, &docs[0], .{});
+    defer freeValue(allocator, &value);
+    var result = try validateValue(allocator, value, schema.object(&fields));
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), result.errors.len);
+    try std.testing.expectEqualStrings("$.s", result.errors[0].path);
+}
+
 test "yaml: formatError allocates string" {
     const allocator = std.testing.allocator;
 
@@ -1121,17 +1194,7 @@ test "yaml: version is single-sourced from build.zig.zon" {
     try std.testing.expectEqual(version.major, (std.SemanticVersion.parse(version_string) catch unreachable).major);
 }
 
-test "parallel re-export is reachable" {
-    // Smoke test: verify parallel.zig is reachable through the public yaml
-    // module, and exercise parallelReduce end-to-end.
-    const data = [_]i32{ 1, 2, 3, 4, 5 };
-    const sum = parallel.parallelReduce(i32, &data, 0, struct {
-        fn add(a: i32, b: i32) i32 {
-            return a + b;
-        }
-    }.add);
-    try std.testing.expectEqual(@as(i32, 15), sum);
-
-    // deinitPool() must be a no-op-safe callable through the re-export.
-    parallel.deinitPool();
+test {
+    // Collects the tests of parallel.zig.
+    if (build_info.thread_pool) _ = parallel;
 }
